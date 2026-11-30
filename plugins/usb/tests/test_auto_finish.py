@@ -1,5 +1,6 @@
 import threading
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 from core.test_runner import TestRunner
@@ -16,6 +17,7 @@ class AutoFinishTests(unittest.TestCase):
             self.runner = TestRunner()
             self.database = database.return_value
             self.reporter = reporter.return_value
+            self.reporter.reserve_pair.return_value = Path("reports", "usb", "USB_Report_2026-01-01")
 
     def join_worker(self):
         worker = self.runner.worker_thread

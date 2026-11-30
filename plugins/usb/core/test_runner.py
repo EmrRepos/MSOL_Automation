@@ -291,12 +291,20 @@ class TestRunner:
                 #
 
                 try:
+                    report_base = self.reporter.reserve_pair()
+                except OSError as ex:
+                    report_base = None
+                    logger(f"[ERROR] Cannot reserve report filenames: {ex}")
 
+                try:
+                    if report_base is None:
+                        raise OSError("Report filenames could not be reserved.")
                     report_pdf = self.reporter.export_pdf(
 
                         device,
                         profile,
-                        result
+                        result,
+                        report_base
                     )
 
                     logger(
@@ -308,14 +316,18 @@ class TestRunner:
                     logger(
                         f"[WARN] PDF Export Failed : {str(ex)}"
                     )
+                    if report_base is not None:
+                        self.reporter.discard_report(report_base.with_suffix(".pdf"), logger)
 
                 try:
-
+                    if report_base is None:
+                        raise OSError("Report filenames could not be reserved.")
                     report_csv = self.reporter.export_csv(
 
                         device,
                         profile,
-                        result
+                        result,
+                        report_base
                     )
 
                     logger(
@@ -327,6 +339,8 @@ class TestRunner:
                     logger(
                         f"[WARN] CSV Export Failed : {str(ex)}"
                     )
+                    if report_base is not None:
+                        self.reporter.discard_report(report_base.with_suffix(".csv"), logger)
 
                 #
                 # Final Status

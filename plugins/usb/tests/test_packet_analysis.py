@@ -4,6 +4,7 @@ import os
 import struct
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -262,6 +263,9 @@ class AnalysisTests(unittest.TestCase):
         doc.close()
         self.assertIn(result.sha256, text.replace("\n", ""))
         self.assertIn("NEEDS REVIEW", text)
+        self.assertLess(text.index("Summary"), text.index("Action required"))
+        self.assertLess(text.index("Action required"), text.index("Findings and observations"))
+        self.assertLess(text.index("Findings and observations"), text.index("coverage and limitations"))
         self.assertNotIn("TestSecret123", text)
         self.assertNotIn("TestSecret123", Path(paths["csv"]).read_text(encoding="utf-8"))
         self.assertFalse(list(self.root.glob("*.json")))
@@ -392,8 +396,15 @@ class AnalysisUITests(unittest.TestCase):
             with patch("ui.packet_analysis_dialog.QFileDialog.getSaveFileName",
                        return_value=("", "")) as save:
                 PacketAnalysisDialog.start_analysis(dialog)
-            self.assertEqual(Path(save.call_args.args[2]).parent, self.root / "reports" / "usb")
+            suggested = Path(save.call_args.args[2])
+            self.assertEqual(suggested.parent, self.root / "reports" / "usb")
+            self.assertEqual(suggested.name, f"USB_Report_{datetime.now():%Y-%m-%d}.pdf")
             self.assertTrue((self.root / "reports" / "usb").is_dir())
+            suggested.with_suffix(".csv").write_text("existing", encoding="utf-8")
+            with patch("ui.packet_analysis_dialog.QFileDialog.getSaveFileName",
+                       return_value=("", "")) as save:
+                PacketAnalysisDialog.start_analysis(dialog)
+            self.assertEqual(Path(save.call_args.args[2]).name, f"USB_Report_{datetime.now():%Y-%m-%d}_2.pdf")
         finally:
             os.chdir(previous)
 
