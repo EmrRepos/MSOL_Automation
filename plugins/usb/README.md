@@ -64,7 +64,6 @@ USB_Pentest_Framework/
 |   |-- usb_class_mapper.py         # USB class labels
 |   |-- test_runner.py              # Execution, cancellation and reporting
 |   |-- test_suite.py               # Standard suite and revalidation
-|   |-- plugin_loader.py            # Plugin discovery
 |   |-- hardware_helpers.py         # USB/serial hardware operations
 |   |-- device_profile.py           # Device-specific serial profiles
 |   |-- serial_evidence.py          # Serial response evidence
@@ -106,9 +105,7 @@ USB_Pentest_Framework/
 |-- device_profiles/                # JSON serial-protocol configuration
 |-- tests/                          # Unit and headless GUI tests
 |-- reports/usb/                    # Default PDF/CSV reports, relative to working directory
-|-- logs/                           # Local log files, where used
 |-- usb_tests.db                    # Local SQLite test history
-`-- .github/workflows/ci.yml         # Windows/Python CI
 ```
 
 ### What is Hardware mode?

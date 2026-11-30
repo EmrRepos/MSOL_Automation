@@ -3,7 +3,7 @@
 MSOL Automation provides two desktop frameworks for testing authorized devices:
 
 - **USB:** discover serial/COM devices, run USB validation and security
-  reviews, use a serial console, and capture or analyze USB traffic.
+  reviews, use a serial console, and analyze USB traffic captured with Wireshark.
 - **EtherNet/IP:** inspect a single authorized target, run bounded baseline or
   selected tests, and record attack-surface review evidence.
 
@@ -59,10 +59,10 @@ does not itself send traffic to a target.
    results.
 
 The USB application also offers separate profiles, a serial console, and
-firmware USB capture. Capture requires additional tools and approval and can
-record traffic from other devices on the same hub. See the
-[USB guide](plugins/usb/README.md) for prerequisites, test limitations,
-capture setup and troubleshooting.
+offline packet analysis. Capture traffic separately using Wireshark and USBPcap;
+captures can include other devices on the same hub. See the
+[USB guide](plugins/usb/README.md) for prerequisites, test limitations and
+packet-analysis guidance.
 
 ### EtherNet/IP: first run
 
@@ -144,9 +144,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build_release.ps1 -Out
 Share only the two `.exe` files, not the `_build` and `_spec` folders. Before
 publishing, test each executable on a clean Windows machine without Python,
 including report export and the approved target-device workflows. The tester
-still needs the device driver; USB capture separately requires USBPcap and
-appropriate permissions. These builds open the GUI; the EtherNet/IP CLI is not
-intended for use through the windowed executable.
+still needs the device driver; capturing with Wireshark separately requires
+USBPcap and appropriate permissions. These builds open the GUI; the EtherNet/IP
+CLI is not intended for use through the windowed executable.
 
 After verification, upload the executables to a versioned release. Generate
 SHA-256 checksums for recipients with:

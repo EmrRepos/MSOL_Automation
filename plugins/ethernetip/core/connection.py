@@ -1,6 +1,5 @@
 import secrets
 import socket
-import struct
 import time
 from datetime import datetime, timezone
 
