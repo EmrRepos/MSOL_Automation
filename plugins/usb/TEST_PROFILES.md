@@ -43,7 +43,7 @@ mode never substitutes simulation for real I/O.
 
 Stress checks are separate selector entries requiring confirmation, not suite
 options or result rows. Active security probes, reconnect, manual serial
-console and firmware capture remain separate. All serial configuration and
+console and packet analysis remain separate. All serial configuration and
 manual communication use **Serial Console** only; the duplicate suite serial
 settings and HEX exchange controls have been removed. The suite never opens a
 serial port or sends protocol commands. Serial access and command/response

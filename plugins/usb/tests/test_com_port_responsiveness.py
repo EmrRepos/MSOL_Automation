@@ -271,10 +271,6 @@ class SidebarLayoutTests(unittest.TestCase):
                 self.assertEqual(window.dashboard.failed_card.value.text(), "1")
                 self.assertEqual(window.dashboard.other_card.value.text(), "4")
                 self.assertEqual(window.run_status.text(), "Finished: SKIPPED")
-                window.test_panel.set_firmware_capture_active(True)
-                self.assertFalse(window.toolbar.start_btn.isEnabled())
-                window.test_panel.set_firmware_capture_active(False)
-                self.assertTrue(window.toolbar.start_btn.isEnabled())
                 with patch.object(window.test_panel.runner, "start"):
                     window.test_panel.start_test()
                 self.assertIs(window.output_tabs.currentWidget(), window.results_panel)

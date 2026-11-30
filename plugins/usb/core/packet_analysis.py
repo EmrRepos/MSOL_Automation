@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from core.firmware_capture import SNAPLEN
+SNAPLEN = 1048576
 
 
 class AnalysisError(Exception):

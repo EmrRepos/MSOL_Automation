@@ -20,8 +20,7 @@ from ui.suite_results_panel import SuiteResultsPanel
 from ui.log_panel import LogPanel
 from ui.settings_dialog import SettingsDialog
 from ui.report_center import ReportCenter
-from core.firmware_capture import CaptureError
-from ui.firmware_capture_panel import FirmwareCapturePanel
+from ui.packet_analysis_dialog import PacketAnalysisDialog
 
 
 class MainWindow(QMainWindow):
@@ -52,7 +51,7 @@ class MainWindow(QMainWindow):
         self.results_panel = SuiteResultsPanel(self, embedded=True)
         self.test_panel.suite_panel = self.results_panel
         self.report_center = ReportCenter()
-        self.firmware_panel = None
+        self.analysis_dialog = None
 
         self.test_panel.dashboard = self.dashboard
         self.test_panel.log_requested.connect(self.log_panel.log)
@@ -112,7 +111,7 @@ class MainWindow(QMainWindow):
         self.toolbar.stop_btn.clicked.connect(self.test_panel.stop_test)
         self.toolbar.report_btn.clicked.connect(self.export_report)
         self.toolbar.report_btn.clicked.connect(self.show_reports)
-        self.toolbar.firmware_btn.clicked.connect(self.open_firmware_capture)
+        self.toolbar.analysis_btn.clicked.connect(self.open_packet_analysis)
 
         self.com_port_panel.log_requested.connect(self.log_panel.log)
         self.com_port_panel.device_selected.connect(
@@ -133,7 +132,6 @@ class MainWindow(QMainWindow):
         self.toolbar.start_btn.setEnabled(
             bool(self.test_panel.selected_device)
             and not self.test_panel.runner.running
-            and not self.test_panel.firmware_capture_active
         )
 
     def show_suite_results(self):
@@ -156,30 +154,14 @@ class MainWindow(QMainWindow):
         self.report_center.load_reports()
         self.report_center.show()
 
-    def prepare_firmware_capture(self):
-        if self.test_panel.runner.running:
-            raise CaptureError("Stop the running test before capturing a firmware update.")
-        console = self.test_panel.serial_console
-        if console is not None and console.is_connected:
-            raise CaptureError(
-                "Disconnect the Serial Console first so ProLink can use the COM port."
-            )
+    def open_packet_analysis(self):
+        if self.analysis_dialog is None:
+            self.analysis_dialog = PacketAnalysisDialog(self)
+            self.analysis_dialog.log_requested.connect(self.log_panel.log)
 
-    def open_firmware_capture(self):
-        if self.firmware_panel is None:
-            self.firmware_panel = FirmwareCapturePanel(
-                self, start_guard=self.prepare_firmware_capture
-            )
-            self.firmware_panel.log_requested.connect(self.log_panel.log)
-            self.firmware_panel.active_changed.connect(
-                self.test_panel.set_firmware_capture_active
-            )
-
-        self.firmware_panel.show()
-        self.firmware_panel.raise_()
-        self.firmware_panel.activateWindow()
-        if not self.firmware_panel.capture.active and not self.firmware_panel.capture.discovering:
-            self.firmware_panel.refresh_hubs()
+        self.analysis_dialog.show()
+        self.analysis_dialog.raise_()
+        self.analysis_dialog.activateWindow()
 
     def closeEvent(self, event):
 
@@ -192,7 +174,7 @@ class MainWindow(QMainWindow):
             )
             event.ignore()
             return
-        if self.firmware_panel is not None and not self.firmware_panel.close():
+        if self.analysis_dialog is not None and not self.analysis_dialog.close():
             event.ignore()
             return
         if self.test_panel.serial_console is not None:

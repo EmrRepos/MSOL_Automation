@@ -9,14 +9,14 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 from PySide6.QtPdf import QPdfDocument
 
-from core.firmware_capture import FirmwareCapture, SNAPLEN
-from core.packet_analysis import AnalysisCancelled, AnalysisError, analyze_capture
+from core.packet_analysis import AnalysisCancelled, AnalysisError, SNAPLEN, analyze_capture
 from core.report_generator import ReportGenerator
-from ui.firmware_capture_panel import FirmwareCapturePanel
+from ui.main_window import MainWindow
 from ui.packet_analysis_dialog import AnalysisWorker, PacketAnalysisDialog
 
 
@@ -311,6 +311,11 @@ class AnalysisUITests(unittest.TestCase):
         self.source = self.root / "capture.pcap"
         self.source.write_bytes(header() + record())
 
+    def cleanup_window(self, window):
+        window.close()
+        window.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
     def test_worker_runs_offline_and_produces_reports(self):
         worker = AnalysisWorker(str(self.source), self.root / "analysis.pdf")
         completed, failed = [], []
@@ -341,8 +346,22 @@ class AnalysisUITests(unittest.TestCase):
         self.assertFalse((self.root / "analysis.csv").exists())
 
     def test_dialog_analysis_finish_and_evidence_selection(self):
-        dialog = PacketAnalysisDialog(capture_path=str(self.source))
-        self.addCleanup(dialog.close)
+        with (
+            patch("core.test_runner.TestHistoryDB"),
+            patch("core.test_runner.ReportGenerator"),
+            patch("ui.com_port_panel.COMPortPanel.start_monitoring"),
+        ):
+            window = MainWindow()
+        self.addCleanup(self.cleanup_window, window)
+        window.toolbar.analysis_btn.click()
+        dialog = window.analysis_dialog
+        self.assertIsNotNone(dialog)
+        with patch(
+            "ui.packet_analysis_dialog.QFileDialog.getOpenFileName",
+            return_value=(str(self.source), ""),
+        ):
+            dialog.btn_browse.click()
+        self.assertEqual(dialog.source_box.text(), str(self.source))
         with patch(
             "ui.packet_analysis_dialog.QFileDialog.getSaveFileName",
             return_value=(str(self.root / "analysis.pdf"), ""),
@@ -362,12 +381,7 @@ class AnalysisUITests(unittest.TestCase):
         self.assertIn("Capture SHA256", dialog.evidence.toPlainText())
         self.assertNotIn("TestSecret123", dialog.evidence.toPlainText())
 
-    def test_active_capture_is_blocked_and_original_cannot_be_overwritten(self):
-        dialog = PacketAnalysisDialog(capture_busy=lambda: True)
-        with patch("ui.packet_analysis_dialog.QMessageBox.warning") as warning:
-            dialog.start_analysis()
-        warning.assert_called_once()
-        self.assertIsNone(dialog.worker)
+    def test_original_capture_cannot_be_overwritten(self):
         dialog = PacketAnalysisDialog(capture_path=str(self.root / "capture.pdf"))
         Path(dialog.source_box.text()).write_bytes(header() + record())
         with (
@@ -393,35 +407,23 @@ class AnalysisUITests(unittest.TestCase):
         self.assertIsNone(dialog.worker)
         self.assertEqual(report.with_suffix(".csv").read_text(encoding="utf-8"), "keep")
 
-    def test_capture_panel_analysis_button_and_busy_close_guard(self):
-        capture = FirmwareCapture(executable="USBPcapCMD.exe")
-        capture.output_path = self.source
-        panel = FirmwareCapturePanel(capture=capture)
-        self.addCleanup(panel.timer.stop)
-        panel.open_analysis()
-        dialog = panel.analysis_dialog
-        assert dialog is not None
-        self.assertEqual(dialog.source_box.text(), str(self.source))
+    def test_main_window_waits_for_analysis_to_stop_before_closing(self):
+        with (
+            patch("core.test_runner.TestHistoryDB"),
+            patch("core.test_runner.ReportGenerator"),
+            patch("ui.com_port_panel.COMPortPanel.start_monitoring"),
+        ):
+            window = MainWindow()
+        self.addCleanup(self.cleanup_window, window)
+        window.open_packet_analysis()
+        dialog = window.analysis_dialog
+        self.assertIsNotNone(dialog)
         worker = Mock()
         dialog.worker = worker
-        panel.update_controls()
-        self.assertFalse(panel.btn_start.isEnabled())
-        with patch.object(panel, "report_error") as error:
-            panel.start_capture()
-        error.assert_called_once()
-        dialog.show()
-        self.assertFalse(dialog.close())
+        self.assertFalse(window.close())
         worker.requestInterruption.assert_called()
         dialog.worker = None
-        dialog.close()
-        capture.active = True
-        panel.update_controls()
-        self.assertFalse(panel.btn_analyze.isEnabled())
-        with patch.object(panel, "report_error") as error:
-            panel.open_analysis()
-        error.assert_called_once()
-        capture.active = False
-        panel.close()
+        self.assertTrue(window.close())
 
 
 if __name__ == "__main__":
