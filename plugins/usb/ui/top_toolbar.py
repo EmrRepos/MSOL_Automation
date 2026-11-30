@@ -19,7 +19,7 @@ class TopToolbar(QWidget):
         self.start_btn = QPushButton("START TEST")
         self.stop_btn = QPushButton("STOP TEST")
         self.report_btn = QPushButton("VIEW REPORTS")
-        self.firmware_btn = QPushButton("FIRMWARE USB CAPTURE")
+        self.analysis_btn = QPushButton("USB PACKET ANALYSIS")
         self.settings_btn = QPushButton("SETTINGS")
         self.start_btn.setObjectName("StartButton")
         self.stop_btn.setObjectName("StopButton")
@@ -29,7 +29,7 @@ class TopToolbar(QWidget):
             self.start_btn,
             self.stop_btn,
             self.report_btn,
-            self.firmware_btn,
+            self.analysis_btn,
             self.settings_btn
         ):
             button.setMinimumHeight(30)

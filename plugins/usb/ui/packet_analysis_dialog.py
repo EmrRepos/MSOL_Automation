@@ -48,20 +48,21 @@ class AnalysisWorker(QThread):
 class PacketAnalysisDialog(QDialog):
     log_requested = Signal(str)
 
-    def __init__(self, parent=None, capture_path="", capture_busy=lambda: False):
+    def __init__(self, parent=None, capture_path=""):
         super().__init__(parent)
         self.setWindowTitle("USB Packet Security Analysis - Offline")
         self.setWindowFlags(
             self.windowFlags() | Qt.WindowType.WindowMinMaxButtonsHint
         )
         self.resize(1050, 780)
-        self.capture_busy = capture_busy
         self.worker = None
         self.analysis_result: AnalysisResult | None = None
         self.report_paths = {}
         layout = QVBoxLayout(self)
         intro = QLabel(
-            "Local, passive analysis of completed USBPcap .pcap files (not PCAPNG). "
+            "Capture USB traffic in Wireshark, stop recording, and save it as a classic "
+            "USBPcap .pcap file (not PCAPNG). Browse to the completed file, then analyze it. "
+            "Analysis is local and does not require administrator rights. "
             "Whole-hub scope: every observation is labelled by USB bus/address, not target identity. "
             "Findings are evidence for review, not proof of exploitability or a security pass. "
             "No capture data is uploaded. PDF/CSV reports omit raw payloads and credential values."
@@ -114,9 +115,6 @@ class PacketAnalysisDialog(QDialog):
 
     def start_analysis(self):
         if self.worker is not None:
-            return
-        if self.capture_busy():
-            self.analysis_error("Stop recording and wait for the capture file to close before analysis.")
             return
         source = Path(self.source_box.text().strip()).resolve()
         if not source.is_file():
@@ -246,4 +244,7 @@ class PacketAnalysisDialog(QDialog):
         super().closeEvent(event)
 
     def reject(self):
-        self.close()
+        if self.worker is not None:
+            self.cancel_analysis()
+            return
+        super().reject()

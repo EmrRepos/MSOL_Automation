@@ -36,7 +36,6 @@ class TestPanel(QGroupBox):
 
         self.selected_device = {}
         self.serial_console = None
-        self.firmware_capture_active = False
         self.suite_panel = None
         self.suite_active = False
         self.dashboard: DashboardPanel | None = None
@@ -89,7 +88,7 @@ class TestPanel(QGroupBox):
             "Live results and combined PDF/CSV reports. Absent interfaces are skipped; "
             "unavailable evidence is blocked. Each check runs once, followed by automatic "
             "completion after 10 seconds. "
-            "Serial, stress and firmware workflows are separate."
+            "Serial, stress and packet analysis workflows are separate."
         )
         self.profile.currentTextChanged.connect(
             lambda text: self.suite_description.setVisible(text == SUITE_NAME)
@@ -118,12 +117,6 @@ class TestPanel(QGroupBox):
         self.log_message("[INFO] START BUTTON PRESSED")
         if self.suite_active:
             self.log_message("[WARN] Wait for the current suite and its reports to finish.")
-            return
-        if self.firmware_capture_active:
-            self.log_message(
-                "[WARN] USB capture is active. Local tests and serial connections "
-                "are blocked to avoid interfering with ProLink."
-            )
             return
         if not self.selected_device:
             self.log_message(
@@ -250,36 +243,23 @@ class TestPanel(QGroupBox):
     def stop_test(self):
 
         self.log_message("[INFO] STOP BUTTON PRESSED")
-        if self.firmware_capture_active:
-            self.log_message(
-                "[INFO] STOP TEST does not stop USB capture or ProLink. "
-                "Use Stop Capture to stop recording only."
-            )
-
         self.runner.stop()
         if self.runner.running:
             self.set_phase("Stop requested; waiting for the current operation and reports.")
             self.log_message(
                 "[INFO] Safe stop requested. Waiting for current test operation and report save; "
-                "new tests/capture remain blocked."
+                "new tests remain blocked."
             )
         if self.serial_console is not None:
             self.serial_console.disconnect_port()
 
-    def set_firmware_capture_active(self, active):
-        self.firmware_capture_active = active
-        self.update_serial_lock()
-        self.activity_changed.emit()
-
     def update_serial_lock(self):
         if self.serial_console is not None:
             self.serial_console.connection_blocked_reason = (
-                "USB capture is active; leave the COM port available for ProLink."
-                if self.firmware_capture_active else
                 "Device suite is active; wait for operations and reports to finish."
                 if self.suite_active else None
             )
-            self.serial_console.setEnabled(not (self.firmware_capture_active or self.suite_active))
+            self.serial_console.setEnabled(not self.suite_active)
 
 
     def update_progress(self, value):

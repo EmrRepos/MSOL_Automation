@@ -14,7 +14,7 @@ from core import database, device_profile
 ROOT = Path(__file__).resolve().parents[1]
 CORE_MODULES = {
     "com_port_manager", "database", "device_manager", "device_profile",
-    "findings", "firmware_capture", "hardware_helpers", "packet_analysis",
+    "findings", "hardware_helpers", "packet_analysis",
     "plugin_loader", "report_generator", "report_paths", "serial_evidence", "test_runner",
     "test_suite", "theme", "usb_class_mapper",
 }

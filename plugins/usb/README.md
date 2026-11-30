@@ -3,7 +3,7 @@
 ## 1. Overview
 
 A Windows desktop application for discovering USB serial/COM devices, running
-validation and security reviews, communicating over serial, capturing USB traffic,
+validation and security reviews, communicating over serial, analyzing USB captures,
 and exporting evidence for development teams.
 
 Device selection uses the connected device's identity, not a fixed VID/PID list.
@@ -15,11 +15,12 @@ sensitive information.
 - **Windows x64** with **Python 3.14 x64** installed; this is the CI-tested environment.
 - A USB serial/COM device and its manufacturer-approved Windows driver for live testing.
 - Internet access for the initial Python dependency installation.
-- **Optional:** Wireshark with USBPcap installed for firmware USB capture; restart Windows if requested.
-- **Capture only:** run the application from an administrator PowerShell terminal.
+- **For new USB captures:** use Wireshark with USBPcap; follow its installation
+  and permission requirements. This application does not record USB traffic.
 - **Firmware updates:** use the manufacturer's approved updater, firmware and maintenance procedure.
 
-Offline capture analysis does not require connected hardware or USBPcap to be running.
+Offline capture analysis does not require administrator rights, connected hardware,
+or USBPcap to be running.
 
 ## 3. Initial Setup
 
@@ -68,7 +69,6 @@ USB_Pentest_Framework/
 |   |-- device_profile.py           # Device-specific serial profiles
 |   |-- serial_evidence.py          # Serial response evidence
 |   |-- findings.py                 # Security finding representation
-|   |-- firmware_capture.py         # Passive USBPcap recording
 |   |-- packet_analysis.py          # Offline USB packet analysis
 |   |-- report_generator.py         # PDF/CSV exports
 |   |-- report_paths.py             # Default report directory
@@ -82,7 +82,6 @@ USB_Pentest_Framework/
 |   |-- device_details_panel.py
 |   |-- test_panel.py
 |   |-- suite_results_panel.py
-|   |-- firmware_capture_panel.py
 |   |-- packet_analysis_dialog.py
 |   |-- report_center.py
 |   |-- log_panel.py
@@ -117,7 +116,7 @@ USB_Pentest_Framework/
 - **On:** allows the selected profile to access real USB/serial hardware, subject to driver permissions.
 - **Off:** uses metadata-only behavior; the standard suite does not perform device I/O and hardware-dependent results remain BLOCKED.
 - **Serial Console:** connects manually with its own settings; it does not require Hardware mode.
-- **Capture and analysis:** separate workflows; Hardware mode does not start them.
+- **Packet analysis:** an offline workflow; Hardware mode does not start it.
 
 Do not replace a production device's driver just to obtain a passing descriptor
 result. Unavailable evidence is not a hardware pass.
@@ -142,8 +141,7 @@ result. Unavailable evidence is not a hardware pass.
 | Reconnect Validation | Runs the separate reconnect-observation workflow. |
 | Stability Validation | Performs repeated observations; not long-duration stability certification. |
 | Serial Console | Sends user-supplied ASCII/HEX and observes responses using configurable serial settings. |
-| Firmware USB Capture | Passively records whole-hub USB traffic while the user runs the vendor updater. |
-| Packet Security Analysis | Reviews supported USB captures for credential-like text, readable data, transfer issues and repeated payloads. |
+| Packet Security Analysis | Reviews Wireshark USBPcap captures for credential-like text, readable data, transfer issues and repeated payloads. |
 | Live Results and Event Log | Displays evidence, outcomes, durations, timestamped boundaries and check separators. |
 | Dashboard | Summarizes detected COM ports and session run counts: started, passed, failed and other outcomes. |
 | Reporting and History | Saves PDF/CSV evidence reports and automated test summaries in SQLite. |
@@ -184,13 +182,16 @@ preserves completed results. The standard suite does not repeat the checks.
 
 - **Separate profiles:** select the required stress, security, reconnect or stability profile, then click START TEST; review any confirmation first.
 - **Serial Console:** select it, click START TEST, configure device-specific framing, then Connect; a missing reply does not prove rejection.
-- **Firmware capture:** open FIRMWARE USB CAPTURE, select the correct root hub and a new capture file, confirm authorization, start recording, perform the approved update externally, then Stop Capture.
-- **Packet analysis:** after capture stops, click Analyze Capture or browse to an existing capture, then Analyze and Save PDF/CSV; select an observation row for packet evidence.
+- **Packet analysis:** use Wireshark with USBPcap to capture authorized traffic,
+  stop recording, and save it as a classic USBPcap `.pcap` file, not PCAPNG.
+  Open **USB PACKET ANALYSIS**, browse to the completed file, then click
+  **Analyze and Save PDF/CSV**; select an observation row for packet evidence.
 
-Capture records every device on the selected hub and may include sensitive
-traffic. It does not launch the updater, send commands or flash firmware.
-Automated tests and serial connections are blocked during capture.
-**STOP TEST does not stop capture or the vendor updater.**
+USBPcap captures may include traffic from every device on the selected hub,
+including sensitive data; isolate the target where possible and protect the file.
+Stop local tests and disconnect the Serial Console before a firmware update.
+The application does not control Wireshark or the vendor updater: **STOP TEST**
+does not stop either of them. Use the manufacturer's approved update procedure.
 
 ### Interpreting results
 
