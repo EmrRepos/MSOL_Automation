@@ -146,6 +146,13 @@ result. Unavailable evidence is not a hardware pass.
 | Dashboard | Summarizes detected COM ports and session run counts: started, passed, failed and other outcomes. |
 | Reporting and History | Saves PDF/CSV evidence reports and automated test summaries in SQLite. |
 
+The CDC Security Review distinguishes a valid Modbus identification reply
+from an exception (such as Illegal Function). An exception confirms a reply,
+not a successful read; invalid or missing replies are inconclusive. The
+read-only probe does not establish that state-changing commands are accepted. For manual
+experiments, disconnect the automated test and use the Serial Console with
+device-documented commands and framing.
+
 The seven standard validations are grouped under **Standard USB Validation**,
 not duplicated as individual selector entries. Detailed profile documentation is
 available in [TEST_PROFILES.md](TEST_PROFILES.md).

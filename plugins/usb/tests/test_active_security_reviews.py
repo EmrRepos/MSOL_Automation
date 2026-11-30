@@ -1,7 +1,8 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from core import findings
+from core.hardware_helpers import modbus_crc
 from core.findings import (
     Finding, FindingReport, CONFIRMED, INCONCLUSIVE, NOT_AFFECTED,
     ATTACK_SURFACE, VULNERABILITY, CRITICAL, HIGH, MEDIUM, INFO, LOW,
@@ -91,29 +92,86 @@ class CDCActiveProbeTests(unittest.TestCase):
         self.assertEqual(result["status"], "PASS")
         self.assertTrue(any("not actively tested" in d.lower() for d in result["details"]))
 
-    def test_readonly_response_is_attack_surface_not_vulnerability(self):
+    def run_modbus_probe(self, response):
         logs, logger = sink()
+        serial_port = MagicMock()
+        serial_port.read.return_value = response
         with (
             patch("plugins.cdc_security_review._hw.cdc_check", return_value=(True, "port_accessible")),
+            patch("serial.Serial", return_value=serial_port),
+            patch("core.hardware_helpers.time.sleep"),
+        ):
+            result = CDCSecurityReview().execute(self.device, logger, use_hardware=True)
+        serial_port.write.assert_called_once_with(bytes.fromhex("6f 11 ec 4c"))
+        return result, "\n".join(logs)
+
+    @staticmethod
+    def modbus_frame(hex_data):
+        body = bytes.fromhex(hex_data)
+        return body + modbus_crc(body).to_bytes(2, "little")
+
+    def test_modbus_exception_reports_rejection_not_a_successful_read(self):
+        result, joined = self.run_modbus_probe(bytes.fromhex("6f 91 01 ed 8d"))
+        assert_contract(self, result)
+        self.assertEqual(result["status"], "PASS")
+        self.assertIn("illegal function", joined.lower())
+        self.assertIn("rejected", joined.lower())
+        self.assertIn("6f 11 ec 4c", joined)
+        self.assertIn("6f 91 01 ed 8d", joined)
+        self.assertTrue(any("Illegal Function" in detail for detail in result["details"]))
+        self.assertNotIn("answers unauthenticated read-only", joined)
+        self.assertNotIn("[SURFACE]", joined)
+        self.assertNotIn("[VULN]", joined)
+
+    def test_other_modbus_exception_does_not_claim_unsupported_function(self):
+        result, joined = self.run_modbus_probe(self.modbus_frame("6f 91 02"))
+        self.assertEqual(result["status"], "PASS")
+        self.assertIn("code 0x02", joined)
+        self.assertNotIn("illegal function", joined.lower())
+        self.assertNotIn("[SURFACE]", joined)
+
+    def test_valid_modbus_identification_reply_is_attack_surface(self):
+        result, joined = self.run_modbus_probe(self.modbus_frame("6f 11 02 42 ff"))
+        self.assertEqual(result["status"], "PASS")
+        self.assertIn("[SURFACE]", joined)
+        self.assertIn("identification response", joined.lower())
+        self.assertNotIn("[VULN]", joined)
+
+    def test_invalid_modbus_responses_are_inconclusive(self):
+        cases = {
+            "bad CRC": bytes.fromhex("6f 91 01 ed 00"),
+            "wrong address": self.modbus_frame("70 91 01"),
+            "wrong function": self.modbus_frame("6f 92 01"),
+            "truncated exception": self.modbus_frame("6f 91"),
+            "wrong byte count": self.modbus_frame("6f 11 03 42 ff"),
+            "too little identification data": self.modbus_frame("6f 11 01 42"),
+            "no response": b"",
+        }
+        for label, response in cases.items():
+            with self.subTest(label=label):
+                result, joined = self.run_modbus_probe(response)
+                self.assertEqual(result["status"], "PASS")
+                self.assertIn("[INCONCLUSIVE]", joined)
+                self.assertNotIn("[SURFACE]", joined)
+                self.assertNotIn("[VULN]", joined)
+                if response:
+                    self.assertIn(response.hex(" "), joined)
+
+    def test_unparsed_serial_reply_does_not_claim_command_acceptance(self):
+        logs, logger = sink()
+        profile = {"commands": [{"name": "query", "payload": "VERSION?"}]}
+        with (
+            patch("plugins.cdc_security_review._hw.cdc_check", return_value=(True, "port_accessible")),
+            patch("plugins.cdc_security_review._profiles.find_profile", return_value=profile),
             patch(
                 "plugins.cdc_security_review._hw.serial_transaction",
-                return_value=(True, {
-                    "request": "6f 11 ec 4c",
-                    "response": "6f 91 01 ed 8d",
-                    "response_len": 5,
-                }),
+                return_value=(True, {"request": "56", "response": "45", "response_len": 1}),
             ),
         ):
             result = CDCSecurityReview().execute(self.device, logger, use_hardware=True)
-        assert_contract(self, result)
-        # A read-only reply is attack surface, not a confirmed vulnerability.
         self.assertEqual(result["status"], "PASS")
-        joined = "\n".join(logs)
-        self.assertIn("[SURFACE]", joined)
-        self.assertIn("read-only", joined.lower())
-        self.assertIn("6f 11 ec 4c", joined)    # TX evidence still present
-        self.assertIn("6f 91 01 ed 8d", joined)  # RX evidence still present
-        self.assertNotIn("[VULN]", joined)
+        self.assertIn("command acceptance is not verified", "\n".join(logs).lower())
+        self.assertNotIn("[SURFACE]", "\n".join(logs))
 
     def test_state_changing_command_requires_optin_and_is_not_sent(self):
         logs, logger = sink()
