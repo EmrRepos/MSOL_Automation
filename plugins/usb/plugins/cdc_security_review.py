@@ -25,11 +25,10 @@ class CDCSecurityReview(TestPlugin):
 
     It distinguishes two very different things:
 
-    * **Attack surface (not a vulnerability).** The device answers a safe,
-      read-only identification probe. This confirms the channel is reachable
-      and processes unauthenticated *reads*, but answering a read-only query is
-      normal for most service ports and does not by itself cross a security
-      boundary. Reported as ATTACK_SURFACE; does not fail the review.
+    * **Attack surface (not a vulnerability).** A valid response to a safe,
+      read-only identification probe indicates that the channel is reachable.
+      An exception response is reported separately and is not a successful
+      read. Neither response alone establishes a vulnerability.
 
     * **Confirmed vulnerability.** The device acts on an unauthenticated
       *state-changing* command (a write / configuration / control request).
@@ -189,68 +188,125 @@ class CDCSecurityReview(TestPlugin):
         )
 
     def _probe_read_only(self, commands, port, settings, report, logger):
-        """Send read-only probes. A response is attack surface, not a vuln."""
+        """Send read-only probes and report only what each response proves."""
 
         if not commands:
             return
 
-        responded = False
-        last_reason = "no_response"
+        failures = []
 
         for command in commands:
             label = command.get("name", "probe")
             logger(f"[INFO] Active probe : sending read-only '{label}'")
 
             try:
-                _sent_ok, result = self._send(port, command, settings, logger)
+                sent_ok, result = self._send(port, command, settings, logger)
             except Exception as ex:
-                last_reason = f"error: {ex}"
+                failures.append(f"{label}: error: {ex}")
+                logger(f"[WARN] Read-only probe '{label}' failed: {ex}")
                 continue
 
-            if result.get("response_len"):
-                responded = True
+            evidence = [
+                f"Probe: {label} (read-only)",
+                f"TX: {result.get('request', '')}",
+                f"RX: {result.get('response', '')}"
+                f" ({result.get('response_len', 0)} bytes)",
+            ]
+            if not sent_ok or not result.get("response_len"):
+                failures.extend(evidence + [
+                    f"Result: {result.get('error', 'no_response')}",
+                ])
+                continue
+
+            if command.get("protocol") == "modbus_rtu":
+                outcome, description = self._classify_modbus_response(result)
+                if outcome == "invalid":
+                    failures.extend(evidence + [f"Result: {description}"])
+                    logger(f"[WARN] Read-only probe '{label}': {description}")
+                    continue
+                if outcome == "exception":
+                    report.add(Finding(
+                        title=f"Service port returned a Modbus exception: {description}",
+                        severity=INFO,
+                        status=CONFIRMED,
+                        evidence=evidence,
+                        impact=(
+                            "A matching, CRC-valid exception response was "
+                            "received; no successful identification response "
+                            "was returned. This does not establish a vulnerability."
+                        ),
+                    ))
+                    return
+
                 report.add(Finding(
-                    title="Service port answers unauthenticated read-only "
-                          "commands",
+                    title="Service port returned a valid Modbus identification "
+                          "response",
                     severity=LOW,
                     status=CONFIRMED,
                     category=ATTACK_SURFACE,
-                    evidence=[
-                        f"Probe: {label} (read-only)",
-                        f"TX: {result.get('request', '')}",
-                        f"RX: {result.get('response', '')}"
-                        f" ({result.get('response_len')} bytes)",
-                        "No authentication was required to read from the "
-                        "device.",
+                    evidence=evidence + [
+                        "The probe did not perform an authentication step.",
                     ],
                     impact=(
-                        "Attack surface, not a confirmed vulnerability: the "
-                        "channel is reachable and processes unauthenticated "
-                        "read/identification requests. Answering a read-only "
-                        "query is normal for a service port; it becomes a "
-                        "vulnerability only if the device also acts on "
-                        "unauthenticated state-changing commands."
+                        "A valid identification response is an exposed "
+                        "capability, not proof of a vulnerability or "
+                        "acceptance of state-changing commands."
                     ),
                     remediation="If the service port should not be openly "
                                 "reachable, require authentication or restrict "
                                 "which hosts may open it.",
                 ))
-                break
+            else:
+                report.add(Finding(
+                    title="Serial data received after a read-only probe",
+                    severity=INFO,
+                    status=CONFIRMED,
+                    evidence=evidence,
+                    impact=(
+                        "The response was not interpreted as a specific "
+                        "protocol reply; command acceptance is not verified."
+                    ),
+                ))
+            return
 
-            last_reason = result.get("error", "no_response")
-
-        if not responded:
+        if failures:
             report.add(Finding(
-                title="Device did not respond to the read-only probe",
+                title="Read-only probe result could not be verified",
                 severity=LOW,
                 status=INCONCLUSIVE,
-                evidence=[f"Last result: {last_reason}"],
+                evidence=failures,
                 impact=(
-                    "The port opened but the device did not answer the known "
-                    "probe. Command acceptance is unconfirmed; the device may "
-                    "use different framing or may be idle."
+                    "No valid, matching response was verified. The device may "
+                    "be idle, use different framing, or return an invalid reply."
                 ),
             ))
+
+    @staticmethod
+    def _classify_modbus_response(result):
+        """Interpret the configured Modbus RTU Report Slave ID probe."""
+        try:
+            request = bytes.fromhex(result.get("request", ""))
+            response = bytes.fromhex(result.get("response", ""))
+        except ValueError:
+            return "invalid", "Invalid request or response bytes"
+        if result.get("crc_ok") is not True:
+            return "invalid", "Response CRC was not verified"
+        if len(request) != 4 or request[1] != 0x11:
+            return "invalid", "Unsupported Modbus probe"
+        if len(response) < 5 or response[0] != request[0]:
+            return "invalid", "Invalid response length or device address"
+        if response[1] == (request[1] | 0x80):
+            if len(response) != 5:
+                return "invalid", "Invalid Modbus exception length"
+            code = response[2]
+            if code == 0x01:
+                return "exception", "0x01 Illegal Function; the requested function was rejected"
+            return "exception", f"code 0x{code:02X}"
+        if response[1] != request[1]:
+            return "invalid", "Response function does not match the probe"
+        if response[2] < 2 or len(response) != response[2] + 5:
+            return "invalid", "Invalid Report Slave ID byte count"
+        return "identification", "Valid identification response"
 
     def _probe_state_changing(
         self, device, commands, port, settings, report, logger
