@@ -219,23 +219,28 @@ analysis cannot guarantee detection of every vulnerability.
 
 ## 7. Supported Report Formats
 
-- **PDF:** readable summaries, evidence, limitations and abbreviation definitions.
+- **PDF:** summaries, outcome meanings, review actions, device details and
+  evidence. The suite overview uses green for PASS, red for FAIL, orange for
+  BLOCKED and blue-grey for SKIPPED alongside text labels; detailed evidence and definitions follow.
 - **CSV:** tabular results with labelled evidence for further review.
 - **JSON reports are not generated.** Device-profile JSON remains configuration.
 
-Standard validation saves the following pair in `reports/usb` relative to the
-working directory, replacing the previous pair on each run:
+Automated validation saves each PDF/CSV pair in `reports/usb` relative to the
+working directory, using the local date:
 
 ```text
-USB_Suite_Validation_Report.pdf
-USB_Suite_Validation_Report.csv
+USB_Report_YYYY-MM-DD.pdf
+USB_Report_YYYY-MM-DD.csv
 ```
 
-Independent test profiles use timestamped report names in the same folder.
-Packet analysis defaults to that folder but allows another destination and
-confirms replacement of existing PDF/CSV reports. Older reports are not moved.
-Report Center lists PDF/CSV in `reports/usb`; reports saved elsewhere can be
-opened from their chosen location.
+Additional reports on the same day get a numbered suffix such as `_2`; existing
+reports are not replaced. Packet analysis suggests the same naming format but
+allows another destination and confirms replacement of existing PDF/CSV reports.
+Older reports are not moved.
+Report Center lists PDFs first and CSVs second, newest first within each group,
+and refreshes while open. Select a report to open it or permanently delete that
+individual file after confirmation; deleting one format does not delete its pair.
+Reports saved elsewhere can be opened from their chosen location.
 Export errors are explicitly logged.
 
 ## 8. Test History
@@ -249,7 +254,7 @@ evidence remains in its reports.
 
 Manual Serial Console sessions and offline packet analysis do not create
 automated test-history entries. Keep the database and required reports when
-archiving results; the standard suite report pair is replaced by the next run.
+archiving results.
 
 ## Development and CI
 

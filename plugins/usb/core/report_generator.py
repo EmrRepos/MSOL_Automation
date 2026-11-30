@@ -1,16 +1,16 @@
 # core/report_generator.py
 
-import os
 import csv
 import ast
 import re
+from collections import Counter
 from pathlib import Path
 from dataclasses import asdict
 from xml.sax.saxutils import escape
 
 from datetime import datetime
 from core.packet_analysis import AnalysisResult
-from core.report_paths import REPORT_DIR
+from core.report_paths import REPORT_DIR, reserve_report_pair
 
 from reportlab.platypus import (
     SimpleDocTemplate,
@@ -22,7 +22,7 @@ from reportlab.platypus import (
 from reportlab.lib import colors
 
 from reportlab.lib.styles import (
-    getSampleStyleSheet
+    getSampleStyleSheet, ParagraphStyle
 )
 
 ABBREVIATIONS = (
@@ -47,6 +47,27 @@ FIELD_LABELS = {
     "bcdDevice": "Device release", "bMaxPacketSize0": "Maximum packet size (endpoint 0)",
     "bNumConfigurations": "Number of configurations", "bInterfaceClass": "Interface class",
     "bEndpointAddress": "Endpoint address",
+}
+
+RESULT_MEANINGS = {
+    "PASS": "The stated check succeeded.",
+    "FAIL": "An evaluated requirement failed.",
+    "BLOCKED": "Evidence or access is unavailable.",
+    "SKIPPED": "The check is not applicable.",
+    "ERROR": "An operation or report failed.",
+    "CANCELLED": "The check did not finish.",
+}
+RESULT_ACTIONS = {
+    "FAIL": "Review the failed check's evidence against its requirements.",
+    "BLOCKED": "Review the missing evidence or access, then repeat the check when available.",
+    "ERROR": "Review the recorded error and resolve it before repeating the check.",
+    "CANCELLED": "Repeat the check if a complete result is required.",
+}
+RESULT_COLORS = {
+    "PASS": colors.HexColor("#17643B"),
+    "FAIL": colors.HexColor("#A02121"),
+    "BLOCKED": colors.HexColor("#914500"),
+    "SKIPPED": colors.HexColor("#3E5870"),
 }
 
 
@@ -93,6 +114,16 @@ class ReportGenerator:
 
         REPORT_DIR.mkdir(parents=True, exist_ok=True)
 
+    def reserve_pair(self):
+        return reserve_report_pair()
+
+    @staticmethod
+    def discard_report(path, logger):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as error:
+            logger(f"[ERROR] Cannot remove incomplete report {path}: {error}")
+
     def export_packet_analysis(self, result: AnalysisResult, base: Path, logger):
         """Export local packet evidence as PDF/CSV; report every export failure."""
         paths = {}
@@ -125,8 +156,30 @@ class ReportGenerator:
                     story.append(Spacer(1, 3))
 
             paragraph("USB Packet Security Analysis Report", "Title")
+            paragraph("Summary", "Heading2")
             bullets(summary)
-            paragraph("Coverage and limitations", "Heading2")
+            paragraph("Action required", "Heading2")
+            if result.findings:
+                for finding in result.findings:
+                    bullets({
+                        f"{finding.title} (bus {finding.bus}, address {finding.address})":
+                        finding.recommendation
+                    })
+            else:
+                paragraph("No configured-rule matches. This does not establish that the device is secure.")
+            paragraph("Findings and observations", "Heading2")
+            if not result.findings:
+                paragraph("No configured-rule matches. This does not establish that the device is secure.")
+            for index, finding in enumerate(result.findings, 1):
+                paragraph(f"{index}. {finding.title} [{finding.severity}] - {finding.verification}", "Heading2")
+                bullets({
+                    "Rule": finding.rule, "Bus": finding.bus, "Address": finding.address,
+                    "Endpoint": f"0x{finding.endpoint:02x}" if finding.endpoint is not None else "Unknown",
+                    "Occurrences": finding.occurrences, "Explanation": finding.explanation,
+                    "Development follow-up": finding.recommendation,
+                    "Packet evidence": [asdict(item) for item in finding.evidence],
+                })
+            paragraph("Appendix: coverage and limitations", "Heading2")
             bullets(result.limitations)
             paragraph("Evidence reference guide", "Heading2")
             bullets({
@@ -140,18 +193,6 @@ class ReportGenerator:
                 "UTC": "Coordinated Universal Time. SHA-256: Secure Hash Algorithm, 256-bit.",
                 "USB / PCAP": "Universal Serial Bus / Packet Capture.",
             })
-            paragraph("Findings and observations", "Heading2")
-            if not result.findings:
-                paragraph("No configured-rule matches. This does not establish that the device is secure.")
-            for index, finding in enumerate(result.findings, 1):
-                paragraph(f"{index}. {finding.title} [{finding.severity}] - {finding.verification}", "Heading2")
-                bullets({
-                    "Rule": finding.rule, "Bus": finding.bus, "Address": finding.address,
-                    "Endpoint": f"0x{finding.endpoint:02x}" if finding.endpoint is not None else "Unknown",
-                    "Occurrences": finding.occurrences, "Explanation": finding.explanation,
-                    "Development follow-up": finding.recommendation,
-                    "Packet evidence": [asdict(item) for item in finding.evidence],
-                })
             SimpleDocTemplate(str(base.with_suffix(".pdf"))).build(story)
             paths["pdf"] = str(base.with_suffix(".pdf").resolve())
         except Exception as error:
@@ -197,13 +238,21 @@ class ReportGenerator:
         return paths, errors
 
     def export_suite(self, result, logger):
-        """Replace the latest suite PDF/CSV reports, preserving evidence and outcomes."""
-        base = REPORT_DIR / "USB_Suite_Validation_Report"
+        """Save a new suite PDF/CSV pair, preserving evidence and outcomes."""
         paths = {}
         result["report_paths"] = paths
         rows = result["results"]
         try:
+            base = self.reserve_pair()
+        except OSError as error:
+            self._suite_report_error(result, logger, "PDF/CSV", error)
+            return paths
+        try:
             styles = getSampleStyleSheet()
+            outcome_style = ParagraphStyle(
+                "ReportOutcome", parent=styles["Normal"],
+                fontName="Helvetica-Bold", textColor=colors.white,
+            )
             story = []
 
             def paragraph(text, style="Normal"):
@@ -216,52 +265,94 @@ class ReportGenerator:
                     story.append(Spacer(1, 3))
 
             paragraph(f"{result.get('suite', 'USB Device Suite')} Report", "Title")
-            paragraph("Run summary", "Heading2")
-            bullets({key: result[key] for key in ("run_id", "status", "mode", "started", "finished")})
-            if "validation" in result:
-                bullets({"Revalidation schedule and coverage": result["validation"]})
-            paragraph("Checks at a glance", "Heading2")
-            overview = Table(
-                [[Paragraph(value, styles["Normal"]) for value in ("Check", "Outcome", "Samples")]] +
-                [[Paragraph(escape(str(value)), styles["Normal"]) for value in (
-                    row["profile"], row["status"], row.get("sample_count", 1)
-                )] for row in rows],
-                colWidths=[270, 110, 70], repeatRows=1, hAlign="LEFT",
+            paragraph("Summary", "Heading2")
+            counts = Counter(row["status"] for row in rows)
+            summary_values = (
+                ("Device", result["device"].get("name", "Not available")),
+                ("Run ID", result["run_id"]),
+                ("Overall result", result["status"]),
+                ("Test mode", result["mode"]),
+                ("Started", result["started"]),
+                ("Finished", result["finished"]),
+                ("Total checks", len(rows)),
             )
-            overview.setStyle(TableStyle([
-                ("BACKGROUND", (0, 0), (-1, 0), colors.lightgrey),
+            summary_table = Table(
+                [[Paragraph(escape(str(value)), styles["Normal"]) for value in pair]
+                 for pair in summary_values],
+                colWidths=[110, 340], hAlign="LEFT",
+            )
+            summary_table.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (0, -1), colors.whitesmoke),
                 ("GRID", (0, 0), (-1, -1), 0.3, colors.grey),
                 ("VALIGN", (0, 0), (-1, -1), "TOP"),
             ]))
+            story.append(summary_table)
+            story.append(Spacer(1, 8))
+            statuses = ("PASS", "FAIL", "BLOCKED", "SKIPPED")
+            other_count = sum(count for status, count in counts.items() if status not in statuses)
+            counts_table = Table([
+                [Paragraph(status, outcome_style) for status in statuses]
+                + [Paragraph("OTHER", styles["Normal"])],
+                [Paragraph(str(counts[status]), styles["Normal"]) for status in statuses]
+                + [Paragraph(str(other_count), styles["Normal"])],
+            ], colWidths=[90] * 5, hAlign="LEFT")
+            count_styles = [
+                ("BACKGROUND", (-1, 0), (-1, 0), colors.lightgrey),
+                ("GRID", (0, 0), (-1, -1), 0.3, colors.grey),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ]
+            for index, status in enumerate(statuses):
+                count_styles.append(("BACKGROUND", (index, 0), (index, 0), RESULT_COLORS[status]))
+            counts_table.setStyle(TableStyle(count_styles))
+            story.append(counts_table)
+            paragraph("Other includes errors, cancelled checks and any other outcomes.")
+            paragraph("Checks at a glance", "Heading2")
+            overview = Table(
+                [[Paragraph(value, styles["Normal"]) for value in ("Check", "Outcome", "What it means", "Samples")]] +
+                [[
+                    Paragraph(escape(str(row["profile"])), styles["Normal"]),
+                    Paragraph(escape(str(row["status"])),
+                              outcome_style if row["status"] in RESULT_COLORS else styles["Normal"]),
+                    Paragraph(escape(RESULT_MEANINGS.get(row["status"], "Review the detailed evidence.")),
+                              styles["Normal"]),
+                    Paragraph(escape(str(row.get("sample_count", 1))), styles["Normal"]),
+                ] for row in rows],
+                colWidths=[130, 75, 190, 55], repeatRows=1, hAlign="LEFT",
+            )
+            table_styles = [
+                ("BACKGROUND", (0, 0), (-1, 0), colors.lightgrey),
+                ("GRID", (0, 0), (-1, -1), 0.3, colors.grey),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ]
+            for index, row in enumerate(rows, 1):
+                if row["status"] in RESULT_COLORS:
+                    table_styles.append(("BACKGROUND", (1, index), (1, index), RESULT_COLORS[row["status"]]))
+            overview.setStyle(TableStyle(table_styles))
             story.append(overview)
+            paragraph("Action required", "Heading2")
+            action_rows = [row for row in rows if row["status"] in RESULT_ACTIONS]
+            if action_rows:
+                for row in action_rows:
+                    bullets({
+                        f"{row['profile']} ({row['status']})": {
+                            "Recorded detail": row["details"][0] if row["details"] else "No detail recorded.",
+                            "Next step": RESULT_ACTIONS[row["status"]],
+                        }
+                    })
+            else:
+                paragraph(
+                    "No failed, blocked, error or cancelled checks were recorded. "
+                    "Review all outcomes and limitations."
+                )
             paragraph(
                 "USB/OS observations do not verify device commands, measurements or protocol correctness. "
                 "Unavailable descriptors remain BLOCKED."
             )
-            paragraph("Device identity", "Heading2")
+            paragraph("Device details", "Heading2")
             bullets(result["device"])
-            paragraph("Abbreviations", "Heading2")
-            table = Table(
-                [[Paragraph("Short form", styles["Normal"]), Paragraph("Meaning", styles["Normal"])]] +
-                [[Paragraph(escape(key), styles["Normal"]), Paragraph(escape(value), styles["Normal"])]
-                 for key, value in ABBREVIATIONS],
-                colWidths=[90, 360], repeatRows=1, hAlign="LEFT",
-            )
-            table.setStyle(TableStyle([
-                ("BACKGROUND", (0, 0), (-1, 0), colors.lightgrey),
-                ("GRID", (0, 0), (-1, -1), 0.3, colors.grey),
-                ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ]))
-            story.append(table)
-            paragraph("Result meanings", "Heading2")
-            bullets({
-                "PASS": "The stated check succeeded; not proof of device-protocol acceptance.",
-                "FAIL": "An evaluated requirement failed.",
-                "BLOCKED": "Insufficient evidence or access; no pass is claimed.",
-                "SKIPPED": "A verified interface is not applicable.",
-                "ERROR": "An operation or report failed.",
-                "CANCELLED": "The test run was stopped before completion.",
-            })
+            paragraph("Detailed evidence", "Heading2")
+            if "validation" in result:
+                bullets({"Revalidation schedule and coverage": result["validation"]})
             for row in rows:
                 paragraph(f"{row['profile']} - {row['status']} ({row['duration']}s active checks)", "Heading2")
                 paragraph(f"Evidence: {row['evidence']}")
@@ -298,10 +389,27 @@ class ReportGenerator:
                         bullets(line)
             for error in result["report_errors"]:
                 paragraph(f"REPORT ERROR: {error}")
+            paragraph("Appendix: result meanings", "Heading2")
+            bullets(RESULT_MEANINGS)
+            paragraph("PASS applies only to the stated check; it does not establish firmware security.")
+            paragraph("Abbreviations", "Heading2")
+            table = Table(
+                [[Paragraph("Short form", styles["Normal"]), Paragraph("Meaning", styles["Normal"])]] +
+                [[Paragraph(escape(key), styles["Normal"]), Paragraph(escape(value), styles["Normal"])]
+                 for key, value in ABBREVIATIONS],
+                colWidths=[90, 360], repeatRows=1, hAlign="LEFT",
+            )
+            table.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (-1, 0), colors.lightgrey),
+                ("GRID", (0, 0), (-1, -1), 0.3, colors.grey),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ]))
+            story.append(table)
             SimpleDocTemplate(str(base.with_suffix(".pdf"))).build(story)
             paths["pdf"] = str(base.with_suffix(".pdf").resolve())
         except Exception as error:
             self._suite_report_error(result, logger, "PDF", error)
+            self.discard_report(base.with_suffix(".pdf"), logger)
         fields = [
             "run_id", "suite", "mode", "started", "finished", "overall_status",
             "device_name", "port", "vid", "pid", "serial",
@@ -333,6 +441,9 @@ class ReportGenerator:
             paths["csv"] = str(base.with_suffix(".csv").resolve())
         except (OSError, csv.Error) as error:
             self._suite_report_error(result, logger, "CSV", error)
+        finally:
+            if "csv" not in paths:
+                self.discard_report(base.with_suffix(".csv"), logger)
         for kind, path in paths.items():
             logger(f"[INFO] Combined suite {kind.upper()} report: {path}")
         return paths
@@ -348,17 +459,10 @@ class ReportGenerator:
         self,
         device,
         profile,
-        result
+        result,
+        base
     ):
-
-        timestamp = datetime.now().strftime(
-            "%Y%m%d_%H%M%S"
-        )
-
-        filename = os.path.join(
-            REPORT_DIR,
-            f"USB_Report_{timestamp}.csv"
-        )
+        filename = str(base.with_suffix(".csv"))
 
         with open(
             filename,
@@ -405,17 +509,10 @@ class ReportGenerator:
         self,
         device,
         profile,
-        result
+        result,
+        base
     ):
-
-        timestamp = datetime.now().strftime(
-            "%Y%m%d_%H%M%S"
-        )
-
-        filename = os.path.join(
-            REPORT_DIR,
-            f"USB_Report_{timestamp}.pdf"
-        )
+        filename = str(base.with_suffix(".pdf"))
 
         doc = SimpleDocTemplate(
             filename
@@ -446,7 +543,7 @@ class ReportGenerator:
 
         story.append(
             Paragraph(
-                "Test Information",
+                "Summary",
                 styles["Heading2"]
             )
         )
@@ -469,14 +566,28 @@ class ReportGenerator:
         story.append(
             Paragraph(
                 f"<b>Result:</b> "
-                f"{result.get('status', 'UNKNOWN')}",
+                f"{escape(str(result.get('status', 'UNKNOWN')))}",
                 styles["Normal"]
             )
         )
 
+        for label, value in (
+            ("Device", device.get("name", "Unknown")),
+            ("Passed checks", result.get("passed", "Not reported")),
+            ("Total checks", result.get("total", "Not reported")),
+        ):
+            story.append(Paragraph(f"<b>{label}:</b> {escape(str(value))}", styles["Normal"]))
+
         story.append(
             Spacer(1, 15)
         )
+
+        story.append(Paragraph("Action required", styles["Heading2"]))
+        action = RESULT_ACTIONS.get(result.get("status"))
+        if action is None:
+            action = "Review the result, detailed evidence and limitations."
+        story.append(Paragraph(escape(action), styles["Normal"]))
+        story.append(Spacer(1, 15))
 
         #
         # Device Information
@@ -484,7 +595,7 @@ class ReportGenerator:
 
         story.append(
             Paragraph(
-                "Device Information",
+                "Device details",
                 styles["Heading2"]
             )
         )
@@ -542,43 +653,12 @@ class ReportGenerator:
         )
 
         #
-        # Validation Summary
-        #
-
-        story.append(
-            Paragraph(
-                "Validation Summary",
-                styles["Heading2"]
-            )
-        )
-
-        story.append(
-            Paragraph(
-                f"Passed Checks : "
-                f"{result.get('passed', 0)}",
-                styles["Normal"]
-            )
-        )
-
-        story.append(
-            Paragraph(
-                f"Total Checks : "
-                f"{result.get('total', 0)}",
-                styles["Normal"]
-            )
-        )
-
-        story.append(
-            Spacer(1, 15)
-        )
-
-        #
         # Validation Details
         #
 
         story.append(
             Paragraph(
-                "Validation Details",
+                "Detailed evidence",
                 styles["Heading2"]
             )
         )
@@ -594,8 +674,9 @@ class ReportGenerator:
 
                 story.append(
                     Paragraph(
-                        f"✓ {item}",
-                        styles["Normal"]
+                        escape(str(item)),
+                        styles["Normal"],
+                        bulletText="-",
                     )
                 )
 
@@ -612,20 +693,17 @@ class ReportGenerator:
             Spacer(1, 20)
         )
 
-        #
-        # Final Status
-        #
-
         story.append(
             Paragraph(
-                "Final Result",
+                "Limitations",
                 styles["Heading2"]
             )
         )
 
         story.append(
             Paragraph(
-                f"<b>{result.get('status', 'UNKNOWN')}</b>",
+                "A PASS applies only to the checks performed; it does not establish "
+                "device-protocol acceptance or firmware security.",
                 styles["Normal"]
             )
         )

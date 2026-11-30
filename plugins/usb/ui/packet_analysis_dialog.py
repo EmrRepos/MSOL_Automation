@@ -1,4 +1,3 @@
-from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QThread, Qt, Signal
@@ -10,7 +9,7 @@ from PySide6.QtWidgets import (
 
 from core.packet_analysis import AnalysisCancelled, AnalysisError, AnalysisResult, analyze_capture
 from core.report_generator import ReportGenerator, readable_text
-from core.report_paths import REPORT_DIR
+from core.report_paths import REPORT_DIR, suggest_report_base
 from dataclasses import asdict
 
 
@@ -122,12 +121,13 @@ class PacketAnalysisDialog(QDialog):
             return
         try:
             REPORT_DIR.mkdir(parents=True, exist_ok=True)
+            suggested_path = suggest_report_base().resolve().with_suffix(".pdf")
         except OSError as error:
-            self.analysis_error(f"Cannot create USB report directory: {error}")
+            self.analysis_error(f"Cannot prepare USB report location: {error}")
             return
         output, _ = QFileDialog.getSaveFileName(
             self, "Save packet analysis PDF and CSV",
-            str(REPORT_DIR.resolve() / f"USB_Packet_Analysis_Report_{datetime.now():%Y%m%d_%H%M%S}.pdf"),
+            str(suggested_path),
             "PDF report (*.pdf)", options=QFileDialog.Option.DontConfirmOverwrite,
         )
         if not output:
