@@ -26,6 +26,21 @@ class UITests(unittest.TestCase):
     def tearDown(self):
         self.root.destroy()
 
+    def test_help_about_displays_release_information(self):
+        from framework.release_info import RELEASE_VERSION
+
+        menu_bar = self.root.nametowidget(self.root.cget('menu'))
+        self.assertEqual(menu_bar.entrycget(0, 'label'), 'Help')
+        help_menu = self.root.nametowidget(menu_bar.entrycget(0, 'menu'))
+        with patch('ui.messagebox.showinfo') as dialog:
+            help_menu.invoke(0)
+        text = dialog.call_args.args[1]
+        self.assertIn(f'v{RELEASE_VERSION}', text)
+        self.assertIn('EtherNet/IP', text)
+        self.assertIn('project author: Kishor Rankhamb', text)
+        self.assertIn('EmrRepo', text)
+        self.assertIs(dialog.call_args.kwargs['parent'], self.root)
+
     def test_live_write_suite_has_separate_confirmation_and_saves_report(self):
         from test_write_tests import WriteSocket
 

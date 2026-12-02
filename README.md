@@ -44,6 +44,8 @@ Run these commands from the repository root:
 Each command opens the selected application; choose and start tests in its UI.
 Starting the USB application scans for COM ports. Opening the EtherNet/IP UI
 does not itself send traffic to a target.
+In either desktop application, choose **Help > About** to see the release
+version and project attribution embedded in that build.
 
 ### USB: first run
 
@@ -122,6 +124,11 @@ the meaning of exit codes.
 
 On Windows x64, set up the shared Python 3.14 environment first, then run:
 
+Before building a new release, update `RELEASE_VERSION` in
+[`framework\release_info.py`](framework/release_info.py) to the intended
+version. Both executables embed that value; moving or renaming an executable
+does not change its displayed version. Existing executables are not updated.
+
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build_release.ps1
@@ -132,7 +139,7 @@ that essential modules and resources are present. It refuses to overwrite an
 existing output directory. For another build, choose a new directory:
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build_release.ps1 -OutputDirectory release-1.0.0
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build_release.ps1 -OutputDirectory release-1.2
 ```
 
 Share only the two `.exe` files, not the `_build` and `_spec` folders. Before
@@ -164,6 +171,7 @@ MSOL_Automation/
 |-- requirements.txt         # Dependencies for both frameworks
 |-- requirements-build.txt   # Additional executable build dependency
 |-- framework/
+|   |-- release_info.py      # Shared release version and About text
 |   `-- plugin_loader/       # Discovery, lifecycle and process isolation
 |-- plugins/
 |   |-- usb/                 # USB application and tests
@@ -172,9 +180,8 @@ MSOL_Automation/
 ```
 
 The launcher discovers plugin adapters in `plugins`. The USB and EtherNet/IP
-adapters run their applications in separate processes. The other folders under
-`framework` are reserved for future shared implementations; protocol-specific
-code remains inside its plugin.
+adapters run their applications in separate processes. Protocol-specific code
+remains inside its plugin.
 
 To add a framework, create `plugins\<name>\__init__.py` and `plugin.py`.
 The latter exports a `Plugin` subclass of

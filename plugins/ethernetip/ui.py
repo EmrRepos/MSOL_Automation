@@ -12,6 +12,10 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
+if not getattr(sys, 'frozen', False):
+    sys.path.append(str(Path(__file__).resolve().parents[2]))
+
+from framework.release_info import about_text
 from modules.discovery import Discovery, Identity, validate_target
 from modules.fuzz_tests import FUZZ_CASES, FuzzTestRunner
 from modules.live_tests import LIVE_CASES, LiveTestRunner, SelectedTestRunner, coverage_matrix
@@ -55,6 +59,11 @@ class AssessmentApp:
         root.geometry('1180x820')
         root.minsize(820, 650)
         root.configure(bg='#eef1f3')
+        menu_bar = tk.Menu(root)
+        help_menu = tk.Menu(menu_bar, tearoff=False)
+        help_menu.add_command(label='About', command=self.show_about)
+        menu_bar.add_cascade(label='Help', menu=help_menu)
+        root.configure(menu=menu_bar)
         self.events = queue.Queue()
         self.busy = False
         self.live_run = None
@@ -98,6 +107,13 @@ class AssessmentApp:
         self._build()
         self._refresh_catalog()
         self.poll_id = self.root.after(100, self._poll)
+
+    def show_about(self) -> None:
+        messagebox.showinfo(
+            'About EtherNet/IP',
+            about_text('EtherNet/IP Security Assessment Workbench'),
+            parent=self.root,
+        )
 
     def _style(self) -> None:
         style = ttk.Style(self.root)

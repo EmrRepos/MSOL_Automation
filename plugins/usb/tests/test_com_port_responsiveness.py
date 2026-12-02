@@ -204,6 +204,27 @@ class SidebarLayoutTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def test_help_about_displays_release_information(self):
+        from framework.release_info import RELEASE_VERSION
+
+        with patch("core.test_runner.TestHistoryDB"), patch("core.test_runner.ReportGenerator"), patch(
+            "ui.com_port_panel.COMPortPanel.start_monitoring"
+        ):
+            window = MainWindow()
+            try:
+                help_menu = window.menuBar().actions()[0].menu()
+                self.assertEqual(help_menu.title(), "Help")
+                with patch("ui.main_window.QMessageBox.about") as dialog:
+                    help_menu.actions()[0].trigger()
+                text = dialog.call_args.args[2]
+                self.assertIn(f"v{RELEASE_VERSION}", text)
+                self.assertIn("project author: Kishor Rankhamb", text)
+                self.assertIn("EmrRepo", text)
+            finally:
+                window.close()
+                window.deleteLater()
+                self.app.processEvents()
+
     def test_sidebar_keeps_test_controls_accessible_on_short_window(self):
         original_style = self.app.styleSheet()
         self.app.setStyleSheet(LIGHT_THEME)

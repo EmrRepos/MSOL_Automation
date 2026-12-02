@@ -287,4 +287,6 @@ USB Validation & Security Testing Console Development Project
 
 ## Version
 
-Current Version: v1.0
+Choose **Help > About** in the application to see the version embedded in
+your build. Release versions are maintained in
+[`framework/release_info.py`](../../framework/release_info.py).
