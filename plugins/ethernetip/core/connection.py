@@ -3,7 +3,7 @@ import socket
 import time
 from datetime import datetime, timezone
 
-from modules.discovery import HEADER, MAX_PAYLOAD, validate_target
+from modules.discovery import HEADER, LIST_IDENTITY, MAX_PAYLOAD, validate_target
 
 
 class ProtocolError(ValueError):
@@ -27,7 +27,14 @@ class EIPConnection:
         self.exchanges: list[dict] = []
 
     def __enter__(self):
-        self.socket = socket.create_connection((self.target, 44818), timeout=self.timeout)
+        try:
+            self.socket = socket.create_connection((self.target, 44818), timeout=self.timeout)
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f'TCP connection to {self.target}:44818 timed out before any test request was sent. '
+                'For a direct connection, check the cable, adapter IPv4 address/subnet, device IP and power. '
+                'Firewall filtering is also possible.'
+            ) from exc
         return self
 
     def __exit__(self, *_args):
@@ -55,7 +62,7 @@ class EIPConnection:
             raise ProtocolError('Connection is unavailable.')
         if len(payload) > MAX_PAYLOAD:
             raise ValueError('Request exceeds the payload limit.')
-        context = secrets.token_bytes(8)
+        context = bytes(8) if command == LIST_IDENTITY else secrets.token_bytes(8)
         request = HEADER.pack(command, len(payload), session, 0, context, 0) + payload
         started = time.monotonic()
         deadline = started + self.timeout
@@ -87,6 +94,11 @@ class EIPConnection:
         except EncapsulationStatus as exc:
             record['error'] = str(exc)
             raise
+        except TimeoutError as exc:
+            self.broken = True
+            message = f'Command 0x{command:04X} timed out waiting for its response: {exc}'
+            record['error'] = message
+            raise TimeoutError(message) from exc
         except (OSError, ValueError) as exc:
             self.broken = True
             record['error'] = str(exc)

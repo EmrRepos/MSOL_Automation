@@ -49,8 +49,10 @@ SURFACES = (
                   'Compare results with the approved access policy. Other objects/tags require device-specific coverage.',
                   'Apply least-privilege object access and engineering network restrictions.'),
     AttackSurface('EIP-05', 'Write and control authorization', 'CIP write / reset / mode services', 'Critical',
-                  'Manual policy review; active tests excluded',
+                  'Limited Identity same-value write-denial checks; process/control writes excluded',
                   'Unauthorized changes could alter process values, controller mode or availability.',
+                  'On an isolated bench, explicitly opt in to Identity attribute 1-3 same-value write-denial checks. '
+                  'These do not verify arbitrary writes or authentication bypass. '
                   'Inspect access controls, physical mode switches and change logs. '
                   'Do not validate with production writes, resets or start/stop requests.',
                   'Enforce change authorization, protected operating modes and physical safeguards.'),

@@ -12,6 +12,63 @@ from test_discovery import identity_payload
 
 
 class CLITests(unittest.TestCase):
+    def test_live_write_cli_requires_separate_approval_and_isolation(self):
+        from test_write_tests import WriteSocket
+
+        base = ['write-test', '192.0.2.10', '--authorized', '--operator', 'Isolated lab / ticket']
+        for extra in ([], ['--write-authorized'], ['--isolated-lab']):
+            with self.subTest(extra=extra), redirect_stderr(io.StringIO()), \
+                    patch('core.connection.socket.create_connection') as connect:
+                with self.assertRaises(SystemExit):
+                    main([*base, *extra])
+                connect.assert_not_called()
+        output = io.StringIO()
+        with redirect_stdout(output), patch('core.connection.socket.create_connection', return_value=WriteSocket()), \
+                patch('threading.Event.wait', return_value=False):
+            self.assertEqual(main([*base, '--write-authorized', '--isolated-lab']), 0)
+        run = json.loads(output.getvalue())['live_test_run']
+        self.assertEqual(run['suite'], 'bounded-identity-write-denial-v1')
+        self.assertTrue(run['write_authorization_attested'])
+
+    def test_write_simulation_is_offline_and_rejects_live_targets(self):
+        output = io.StringIO()
+        with redirect_stdout(output), patch('socket.socket') as socket, \
+                patch('socket.create_connection') as connect:
+            self.assertEqual(main(['simulate-write']), 0)
+        socket.assert_not_called()
+        connect.assert_not_called()
+        self.assertEqual(json.loads(output.getvalue())['mode'], 'offline_write_simulation')
+        for extra in (['192.0.2.10'], ['--authorized'], ['--fuzz-authorized'], ['--case', 'CIP-01']):
+            with self.subTest(extra=extra), redirect_stderr(io.StringIO()), \
+                    patch('main.run_write_simulation') as simulate:
+                with self.assertRaises(SystemExit):
+                    main(['simulate-write', *extra])
+                simulate.assert_not_called()
+
+    def test_policy_is_checked_before_network_and_does_not_add_requests(self):
+        from test_live_tests import DeviceSocket
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'policy.json'
+            profile = {'name': 'Lab', 'target': '192.0.2.10', 'policy_reference': 'Lab policy',
+                       'network_vantage': 'Test VLAN', 'read_access': {'CIP-01': 'deny'}}
+            path.write_text(json.dumps(profile), encoding='utf-8')
+            arguments = ['test', '192.0.2.10', '--authorized', '--operator', 'Lab',
+                         '--case', 'CIP-01', '--profile', str(path)]
+            device = DeviceSocket()
+            output = io.StringIO()
+            with redirect_stdout(output), patch('core.connection.socket.create_connection', return_value=device), \
+                    patch('threading.Event.wait', return_value=False):
+                self.assertEqual(main(arguments), 0)
+            self.assertEqual(device.commands, [0x65, 0x6F, 0x66])
+            self.assertEqual(json.loads(output.getvalue())['security_policy']['policy_violation_count'], 1)
+            profile['target'] = '192.0.2.11'
+            path.write_text(json.dumps(profile), encoding='utf-8')
+            with redirect_stderr(io.StringIO()), patch('core.connection.socket.create_connection') as connect:
+                with self.assertRaises(SystemExit):
+                    main(arguments)
+                connect.assert_not_called()
+
     def test_catalog_is_offline(self):
         output = io.StringIO()
         with redirect_stdout(output), patch('main.Discovery.discover') as discover:

@@ -66,7 +66,7 @@ class DiscoveryTests(unittest.TestCase):
         if payload is None:
             payload = identity_payload()
         if header is None:
-            header = HEADER.pack(LIST_IDENTITY, len(payload), 0, 0, b'context!', 0)
+            header = HEADER.pack(LIST_IDENTITY, len(payload), 0, 0, bytes(8), 0)
         connection = MagicMock()
         connection.__enter__.return_value = connection
         connection.recv.side_effect = [header[:5], header[5:], payload[:3], payload[3:]]
@@ -74,28 +74,26 @@ class DiscoveryTests(unittest.TestCase):
 
     def test_single_request_fragmented_response_and_cleanup(self):
         connection = self.exchange()
-        with patch('modules.discovery.secrets.token_bytes', return_value=b'context!'), patch(
-            'modules.discovery.socket.create_connection', return_value=connection
-        ) as connect:
+        with patch('modules.discovery.socket.create_connection', return_value=connection) as connect:
             identities = Discovery().discover('192.0.2.10')
         self.assertEqual(len(identities), 1)
         connect.assert_called_once_with(('192.0.2.10', 44818), timeout=3.0)
-        connection.sendall.assert_called_once_with(HEADER.pack(LIST_IDENTITY, 0, 0, 0, b'context!', 0))
+        connection.sendall.assert_called_once_with(HEADER.pack(LIST_IDENTITY, 0, 0, 0, bytes(8), 0))
         connection.__exit__.assert_called_once()
 
     def test_invalid_headers(self):
         for command, size, session, status, context, options in (
             (1, 0, 0, 0, b'context!', 0),
-            (LIST_IDENTITY, 0, 0, 1, b'context!', 0),
+            (LIST_IDENTITY, 0, 0, 1, bytes(8), 0),
             (LIST_IDENTITY, 0, 0, 0, b'invalid!', 0),
-            (LIST_IDENTITY, 0, 1, 0, b'context!', 0),
-            (LIST_IDENTITY, 0, 0, 0, b'context!', 1),
-            (LIST_IDENTITY, 16385, 0, 0, b'context!', 0),
+            (LIST_IDENTITY, 0, 1, 0, bytes(8), 0),
+            (LIST_IDENTITY, 0, 0, 0, bytes(8), 1),
+            (LIST_IDENTITY, 16385, 0, 0, bytes(8), 0),
         ):
             connection = self.exchange(HEADER.pack(command, size, session, status, context, options))
             with self.subTest(command=command, status=status, size=size), patch(
-                'modules.discovery.secrets.token_bytes', return_value=b'context!'
-            ), patch('modules.discovery.socket.create_connection', return_value=connection):
+                'modules.discovery.socket.create_connection', return_value=connection
+            ):
                 with self.assertRaises(DiscoveryError):
                     Discovery().discover('192.0.2.10')
 

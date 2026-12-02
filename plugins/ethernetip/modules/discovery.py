@@ -1,5 +1,4 @@
 import ipaddress
-import secrets
 import socket
 import struct
 import time
@@ -103,7 +102,7 @@ class Discovery:
         address = validate_target(target)
         if not 0.2 <= timeout <= 5.0:
             raise DiscoveryError('Timeout must be between 0.2 and 5 seconds.')
-        context = secrets.token_bytes(8)
+        context = bytes(8)
         request = HEADER.pack(LIST_IDENTITY, 0, 0, 0, context, 0)
         deadline = time.monotonic() + timeout
         with socket.create_connection((address, 44818), timeout=timeout) as connection:

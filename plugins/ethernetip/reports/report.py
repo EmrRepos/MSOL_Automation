@@ -7,15 +7,17 @@ from reportlab.platypus.doctemplate import LayoutError
 
 from modules.discovery import Identity, validate_target
 from modules.live_tests import coverage_matrix
+from modules.policy import SecurityProfile, evaluate_policy
 from modules.security import REFERENCES, SecurityAssessment
-from reports.pdf import save_pdf
+from reports.pdf import save_pdf, save_write_simulation_pdf
 
 
 class ReportGenerator:
     def build(self, target: str, operator: str, authorized: bool, mode: str,
               outcome: str, identities: list[Identity], assessment: SecurityAssessment,
               observed_at: str | None = None, live_run: dict | None = None,
-              completed_at: str | None = None, request_description: str | None = None) -> dict:
+              completed_at: str | None = None, request_description: str | None = None,
+              profile: SecurityProfile | None = None) -> dict:
         if mode not in ('live', 'sample', 'manual'):
             raise ValueError('Unknown evidence mode.')
         target = validate_target(target)
@@ -29,6 +31,11 @@ class ReportGenerator:
             raise ValueError('Live-suite evidence must match the authorized report scope.')
         mixed = bool(live_run and live_run['suite'] == 'bounded-selected-mixed-v1')
         fuzz = bool(live_run and live_run['suite'] in ('bounded-cip-fuzz-v1', 'bounded-selected-mixed-v1'))
+        writes = bool(live_run and live_run['suite'] == 'bounded-identity-write-denial-v1')
+        if writes and live_run is not None and (
+            live_run.get('write_authorization_attested') is not True or live_run.get('isolated_lab_attested') is not True
+        ):
+            raise ValueError('Live write-denial evidence requires separate write approval and isolated-bench attestation.')
         if fuzz and live_run is not None and live_run.get('fuzz_authorization_attested') is not True:
             raise ValueError('Fuzz-suite evidence requires separate fuzz authorization.')
         selected_cases = (live_run.get('selected_cases') or
@@ -39,8 +46,11 @@ class ReportGenerator:
                 if result['status'] == 'protocol_anomaly':
                     candidates.append({
                         'test_id': result['id'], 'title': result['title'],
-                        'classification': 'Protocol anomaly requiring developer verification; not a confirmed vulnerability.',
-                        'expected': 'A structurally valid response to the documented request, or a valid rejection.',
+                        'classification': ('Unexpected Identity write behavior requiring developer verification; '
+                                           'not a confirmed vulnerability.' if writes else
+                                           'Protocol anomaly requiring developer verification; not a confirmed vulnerability.'),
+                        'expected': ('Write denied for read-only Identity metadata; read-back unchanged.' if writes else
+                                     'A structurally valid response to the documented request, or a valid rejection.'),
                         'actual': result['detail'], 'exchange_indices': result['exchange_indices'],
                         'next_action': 'Compare the captured bytes with applicable vendor/ODVA specifications; '
                                        'repeat only on approved isolated hardware and document operational impact.',
@@ -54,7 +64,8 @@ class ReportGenerator:
                 'target': target, 'operator_and_scope': operator.strip(),
                 'authorization_attested': authorized, 'mode': mode,
                 'transport': 'TCP 44818',
-                'request': ('Bounded mixed baseline and fuzz selection' if mixed else
+                'request': ('Bounded same-value Identity write-denial checks' if writes else
+                            'Bounded mixed baseline and fuzz selection' if mixed else
                             'Bounded CIP fuzz suite' if fuzz else
                             'Bounded Identity/CIP baseline' if live_run else
                             (request_description or 'ListIdentity (0x0063)') if mode == 'live' else 'No live request'),
@@ -68,13 +79,15 @@ class ReportGenerator:
             'live_test_run': live_run,
             'coverage_matrix': coverage_matrix(),
             'developer_review_candidates': candidates,
+            'security_policy': evaluate_policy(target, mode, live_run, profile),
             'reproduction': {
                 'prerequisites': 'Same approved target, network vantage point, device build/configuration and maintenance conditions.',
-                'cli_arguments': (['python', 'main.py', 'selected' if mixed else 'fuzz' if fuzz else 'test', target, '--authorized',
+                'cli_arguments': (['python', 'main.py', 'write-test' if writes else 'selected' if mixed else 'fuzz' if fuzz else 'test', target, '--authorized',
                                    '--operator', operator.strip(), '--timeout',
                                    str(live_run['limits']['request_timeout_seconds'])] +
                                   (['--fuzz-authorized'] if fuzz else []) +
-                                  [value for identifier in selected_cases for value in ('--case', identifier)]
+                                  (['--write-authorized', '--isolated-lab'] if writes else
+                                   [value for identifier in selected_cases for value in ('--case', identifier)])
                                   if live_run else None),
                 'evidence': 'Live-suite exchanges contain exact bounded wire bytes, timestamps and timings. '
                             'Session handles and sender contexts will differ on subsequent runs.',
@@ -87,6 +100,9 @@ class ReportGenerator:
                 'Read-only and malformed traffic can affect fragile ICS devices; use an approved window.',
                 'The baseline suite reads Identity attributes 1-7. The separately enabled fuzz suite sends '
                 'four boundary or malformed CIP requests. Neither sends write services, resets, I/O traffic or flooding.',
+                'The separate live write-denial suite repeats the original values of Identity attributes 1-3 only. '
+                'It does not prove arbitrary modification, authentication bypass or device-wide write protection. '
+                'Even same-value writes can have side effects. No automatic corrective writes or retries are attempted.',
                 'A sent UnregisterSession and local socket closure do not prove remote session deletion.',
                 'Packet evidence hashes detect changes only against a separately trusted hash; they are not signatures.',
                 'No vulnerability, CVE applicability or compliance verdict is inferred from identity.',
@@ -98,15 +114,9 @@ class ReportGenerator:
         }
 
     def save(self, path: str, report: dict) -> None:
-        destination = Path(path)
-        suffix = destination.suffix.lower()
-        if suffix not in ('.pdf', '.json'):
-            raise ValueError('Report output must use a .pdf or .json extension.')
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        if suffix == '.pdf':
-            try:
-                save_pdf(str(destination), report)
-            except LayoutError as exc:
-                raise ValueError(f'Could not format the PDF report: {exc}') from exc
-        elif suffix == '.json':
-            destination.write_text(json.dumps(report, indent=2, ensure_ascii=True) + '\n', encoding='utf-8')
+        if Path(path).suffix.lower() != '.pdf':
+            raise ValueError('Report output must use a .pdf extension.')
+        try:
+            save_pdf(path, report)
+        except LayoutError as exc:
+            raise ValueError(f'Could not format the PDF report: {exc}') from exc
