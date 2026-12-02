@@ -1079,10 +1079,12 @@ class AssessmentApp:
             lines.extend([observation['classification'], observation['summary'], observation['limits'], ''])
         if not self.identities:
             lines.append('No identity evidence. This does not establish that the target is secure.')
-        policy = evaluate_policy(self.scope_target, self.mode, self.live_run, self.security_profile)
-        if not self.security_profile:
+        if self.scope_target is None:
+            lines.append('\nSecurity policy: Not assessed - assessment scope is not recorded.')
+        elif not self.security_profile:
             lines.append('\nSecurity policy: Not assessed - no approved policy supplied.')
         else:
+            policy = evaluate_policy(self.scope_target, self.mode, self.live_run, self.security_profile)
             lines.append(f"\nRead-access policy deviations: {policy['policy_violation_count']}")
             for check in policy['checks']:
                 if check['expected_access'] != 'unspecified':
@@ -1145,18 +1147,69 @@ class AssessmentApp:
         except ValueError as exc:
             messagebox.showerror('Report not saved', str(exc), parent=self.root)
             return False
-        path = filedialog.asksaveasfilename(parent=self.root, defaultextension='.pdf',
-                                          filetypes=[('PDF report', '*.pdf')],
-                                          initialfile=f'ethernet-ip-{self.mode}-{self.scope_target}.pdf')
-        if path:
-            try:
-                ReportGenerator().save(path, report)
-            except (OSError, ValueError) as exc:
-                messagebox.showerror('Export failed', str(exc), parent=self.root)
-                return False
-            self.status.set(f'Report exported | {path}')
-            return True
-        return False
+        try:
+            path, number = self._next_report_path()
+            ReportGenerator().save(str(path), report, include_packet_evidence=self.include_evidence.get())
+            run = report['live_test_run']
+            if run and run['exchanges']:
+                evidence_path = path.with_suffix('.evidence.json')
+                with evidence_path.open('x', encoding='utf-8', newline='') as stream:
+                    stream.write(json.dumps(run['exchanges'], sort_keys=True))
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('Report save failed', str(exc), parent=self.root)
+            return False
+        self.current_report_path = path
+        self.current_report_number = number
+        self.report_is_current = True
+        self.open_report_button.configure(text=f'Open current report (#{number})', state='normal')
+        self.status.set(f'Report #{number} saved | {path}')
+        return True
+
+    def export_report(self) -> bool:
+        if self.busy:
+            return False
+        if self._has_unsaved_review():
+            messagebox.showwarning('Unsaved review', 'Save the current review before exporting the report.',
+                                   parent=self.root)
+            return False
+        try:
+            report = self.build_report()
+            directory = Path.cwd() / 'reports' / 'ethernetip'
+            directory.mkdir(parents=True, exist_ok=True)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('Report not saved', str(exc), parent=self.root)
+            return False
+        path = filedialog.asksaveasfilename(
+            parent=self.root, initialdir=str(directory), defaultextension='.pdf',
+            filetypes=[('PDF report', '*.pdf'), ('JSON report', '*.json')])
+        if not path:
+            return False
+        try:
+            ReportGenerator().save(path, report, include_packet_evidence=self.include_evidence.get())
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('Export failed', str(exc), parent=self.root)
+            return False
+        self.status.set(f'Report exported | {path}')
+        return True
+
+    def open_current_report(self) -> bool:
+        return self._open_report(self.current_report_path)
+
+    def _open_report(self, path: Path | None) -> bool:
+        if path is None or not path.is_file():
+            messagebox.showinfo('No current report', 'Generate a report by completing an assessment first.',
+                                parent=self.root)
+            return False
+        try:
+            opener = getattr(os, 'startfile', None)
+            if opener is not None:
+                opener(str(path))
+            elif not webbrowser.open(path.as_uri()):
+                raise OSError('No application is available to open the PDF report.')
+        except OSError as exc:
+            messagebox.showerror('Could not open report', str(exc), parent=self.root)
+            return False
+        return True
 
 
 def launch() -> None:

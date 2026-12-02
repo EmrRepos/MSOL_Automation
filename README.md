@@ -66,21 +66,14 @@ packet-analysis guidance.
 
 ### EtherNet/IP: first run
 
-1. Launch EtherNet/IP and select **Load sample** to explore the UI without
-   sending network traffic.
-2. For a real assessment, enter the approved target IPv4 address and operator
-   or scope reference, and attest authorization in the UI.
-3. In **Runnable tests**, select one or more applicable cases and click
-   **Run selected**, or choose **Run live suite** for the bounded baseline.
-   Fuzz tests require separate approval and confirmation.
-4. Review the results and use **Export PDF** to save them. The export dialog
-   also allows JSON.
-
-The **Excel cases (46)** tab shows the baseline workbook cases and their
-coverage. Some are only partially covered, manual, profile-dependent or
-excluded; they are not all runnable. Device applicability is not automatically
-determined. Export evidence before starting another assessment if it must be
-retained, since a new run replaces the current assessment.
+1. Launch EtherNet/IP, enter the approved target IPv4 address and operator or
+   scope reference, and confirm authorization.
+2. Optionally select **Check TCP 44818** and confirm the connection check.
+   A timeout is inconclusive; it does not prove a firewall is responsible.
+3. Select applicable tests and click **Run**. Baseline tests are preselected;
+   fuzz and live write-denial checks require separate authorization.
+4. Open the automatically saved report with **Open current report**. Select
+   **Include packet evidence in report** for a hex/ASCII appendix.
 
 See the [EtherNet/IP guide](plugins/ethernetip/README.md) for test selection,
 traffic limits, safety requirements and interpretation of results.
@@ -92,12 +85,13 @@ When launched from the repository root, default report locations are:
 | Framework | Location | Format and saving |
 | --- | --- | --- |
 | USB | `reports\usb` | Automated tests save PDF and CSV reports. The Report Center can open them. |
-| EtherNet/IP | `reports\ethernetip` | The UI export dialog defaults here; saving a PDF or JSON report is manual. |
+| EtherNet/IP | `reports\ethernetip` | Numbered PDF reports save automatically; recorded exchanges also save as sensitive `.evidence.json` files. |
 
 For source runs, USB test history is stored in `plugins\usb\usb_tests.db`,
 regardless of the launch directory. An existing root `usb_tests.db` is not
-moved or merged automatically. Report paths are relative to the directory from
-which the launcher is run. Protect history, reports, logs and captures: they
+moved or merged automatically. USB report paths are relative to the launch
+directory; EtherNet/IP reports are saved beside the source repository or executable.
+Protect history, reports, logs and captures: they
 may contain device or assessment information.
 
 Interpret results in context: **BLOCKED**, **SKIPPED**, **ERROR** and
@@ -157,8 +151,8 @@ Get-FileHash .\release\USB.exe, .\release\Ethernetip.exe -Algorithm SHA256
 
 The USB executable writes reports and history under
 `%LOCALAPPDATA%\USB_Pentest_Framework`. Its bundled device profiles are
-read-only resources, not persistent user-editable files. EtherNet/IP exports
-are saved manually to the destination selected in the UI.
+read-only resources, not persistent user-editable files. EtherNet/IP saves
+numbered reports beside its executable.
 
 ## Repository layout
 

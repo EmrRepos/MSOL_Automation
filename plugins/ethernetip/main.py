@@ -24,7 +24,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--isolated-lab', action='store_true', help='Attest isolated bench with no connected process or outputs')
     parser.add_argument('--operator', help='Operator name and scope/ticket reference')
     parser.add_argument('--timeout', type=float, default=3.0, help='Total request deadline, 0.2 to 5 seconds')
-    parser.add_argument('--output', help='PDF report path (discover, test, fuzz or selected)')
+    parser.add_argument('--output', help='PDF or JSON report path')
     parser.add_argument('--case', action='append', help='Executable test ID; repeat for multiple cases')
     parser.add_argument('--profile', help='Optional approved read-access policy JSON (test or selected only)')
     args = parser.parse_args(argv)
@@ -32,8 +32,22 @@ def main(argv: list[str] | None = None) -> int:
         parser.error('--write-authorized and --isolated-lab are available only for write-test')
     if args.case is not None and args.command not in ('test', 'fuzz', 'selected'):
         parser.error('--case is available only for test, fuzz or selected')
-    if args.output and Path(args.output).suffix.lower() != '.pdf':
-        parser.error('--output must use a .pdf extension')
+    if args.output and Path(args.output).suffix.lower() not in ('.pdf', '.json'):
+        parser.error('--output must use a .pdf or .json extension')
+    if args.profile and args.command not in ('test', 'selected'):
+        parser.error('--profile is available only for test or selected')
+    if args.command == 'simulate-write':
+        if args.target or args.authorized or args.fuzz_authorized or args.operator or args.profile:
+            parser.error('simulate-write is offline and does not accept a target or live authorization')
+        simulation = run_write_simulation()
+        if args.output:
+            try:
+                ReportGenerator().save_write_simulation(args.output, simulation)
+            except (OSError, ValueError) as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
+        print(json.dumps(simulation, indent=2))
+        return 0
     if args.command == 'gui':
         from ui import launch
         launch()
@@ -50,6 +64,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.error('fuzz also requires --fuzz-authorized')
     if args.command == 'write-test' and not (args.write_authorized and args.isolated_lab):
         parser.error('write-test also requires --write-authorized and --isolated-lab')
+    profile = None
+    if args.profile:
+        try:
+            profile = SecurityProfile.load(args.profile)
+            profile.validate_target(args.target)
+        except (OSError, ValueError) as exc:
+            parser.error(f'Invalid read-access policy: {exc}')
     if args.command in ('test', 'fuzz', 'selected', 'write-test'):
         try:
             if args.command == 'write-test':

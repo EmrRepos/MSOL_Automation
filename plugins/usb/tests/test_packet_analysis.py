@@ -438,6 +438,7 @@ class AnalysisUITests(unittest.TestCase):
 
     def test_overwrite_requires_confirmation_for_either_report(self):
         dialog = PacketAnalysisDialog(capture_path=str(self.source))
+        self.addCleanup(self.cleanup_window, dialog)
         report = self.root / "existing.pdf"
         report.with_suffix(".csv").write_text("keep", encoding="utf-8")
         with (

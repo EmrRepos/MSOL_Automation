@@ -1,9 +1,11 @@
 import hashlib
 import json
+import os
 import tempfile
 import tkinter as tk
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 from ui import AssessmentApp
 

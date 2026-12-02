@@ -44,6 +44,12 @@ class CLITests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     main(['simulate-write', *extra])
                 simulate.assert_not_called()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'simulation.json'
+            with redirect_stdout(io.StringIO()), patch('socket.create_connection') as connect:
+                self.assertEqual(main(['simulate-write', '--output', str(path)]), 0)
+            connect.assert_not_called()
+            self.assertTrue(json.loads(path.read_text(encoding='utf-8'))['synthetic'])
 
     def test_policy_is_checked_before_network_and_does_not_add_requests(self):
         from test_live_tests import DeviceSocket
@@ -67,6 +73,11 @@ class CLITests(unittest.TestCase):
             with redirect_stderr(io.StringIO()), patch('core.connection.socket.create_connection') as connect:
                 with self.assertRaises(SystemExit):
                     main(arguments)
+                connect.assert_not_called()
+            with redirect_stderr(io.StringIO()), patch('core.connection.socket.create_connection') as connect:
+                with self.assertRaises(SystemExit):
+                    main(['fuzz', '192.0.2.10', '--authorized', '--fuzz-authorized',
+                          '--operator', 'Lab', '--profile', str(path)])
                 connect.assert_not_called()
 
     def test_catalog_is_offline(self):

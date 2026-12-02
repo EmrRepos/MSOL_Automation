@@ -100,9 +100,12 @@ def save_pdf(path: str, report: dict, *, include_packet_evidence: bool = True) -
     document = SimpleDocTemplate(path, pagesize=A4, leftMargin=18 * mm, rightMargin=18 * mm,
                                  topMargin=16 * mm, bottomMargin=18 * mm)
     story = []
+    paragraph_texts = []
 
     def paragraph(value, style='Compact'):
-        content = escape(_value(value)).replace('\n', '<br/>')
+        raw = _value(value)
+        paragraph_texts.append(raw)
+        content = escape(raw).replace('\n', '<br/>')
         return Paragraph(content or ' ', styles[style])
 
     def text(value, style='Compact'):
@@ -374,18 +377,7 @@ def save_pdf(path: str, report: dict, *, include_packet_evidence: bool = True) -
                                          else 'No response bytes recorded.'), 'Small')
             story.append(Spacer(1, 2))
 
-    def plain_text(items):
-        pieces = []
-        for item in items:
-            if isinstance(item, Table):
-                pieces.append(plain_text(item._cellvalues))
-            elif isinstance(item, (list, tuple)):
-                pieces.append(plain_text(item))
-            elif isinstance(item, Paragraph):
-                pieces.append(item.getPlainText())
-        return '\n'.join(pieces)
-
-    content = plain_text(story)
+    content = '\n'.join(paragraph_texts)
     used = [(term, meaning) for term, meaning in ABBREVIATIONS
             if re.search(r'(?<![A-Za-z0-9])' + re.escape(term) + r'(?![A-Za-z0-9])', content)]
     if used:
