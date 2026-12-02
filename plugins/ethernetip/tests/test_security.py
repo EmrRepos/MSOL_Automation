@@ -2,15 +2,52 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+import re
 from unittest.mock import patch
 
+from reportlab.platypus import Preformatted, Table
+
 from modules.discovery import parse_identity_payload
+from modules.policy import SecurityProfile
 from modules.security import REVIEW_STATUSES, SURFACES, SecurityAssessment
 from reports.report import ReportGenerator
 from test_discovery import identity_payload
 
 
+def story_text(elements):
+    parts = []
+    for element in elements:
+        if isinstance(element, Table):
+            for row in element._cellvalues:
+                parts.extend(story_text(row).splitlines())
+        elif isinstance(element, (list, tuple)):
+            parts.extend(story_text(element).splitlines())
+        elif isinstance(element, Preformatted):
+            parts.extend(element.lines)
+        elif hasattr(element, 'getPlainText'):
+            parts.append(element.getPlainText())
+    return '\n'.join(parts)
+
+
 class SecurityTests(unittest.TestCase):
+    def test_simulation_pdf_is_explicitly_synthetic_and_contains_restore_failure(self):
+        from modules.write_simulation import run_write_simulation
+
+        simulation = run_write_simulation()
+        generator = ReportGenerator()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'simulation.pdf'
+            generator.save_write_simulation(str(path), simulation)
+            self.assertTrue(path.read_bytes().startswith(b'%PDF-'))
+        with patch('reports.pdf.SimpleDocTemplate') as document:
+            generator.save_write_simulation('simulation.pdf', simulation)
+        content = story_text(document.return_value.build.call_args.args[0])
+        self.assertIn('SYNTHETIC SIMULATION ONLY', content)
+        self.assertIn('restoration_failed', content)
+        self.assertIn('Simulated restoration was denied', content)
+        with self.assertRaisesRegex(ValueError, 'synthetic'):
+            generator.save_write_simulation('simulation.pdf', {'mode': 'live', 'synthetic': False})
+
     def test_catalog_unique_and_unassessed(self):
         catalog = SecurityAssessment().catalog()
         self.assertEqual(len({entry['identifier'] for entry in catalog}), len(SURFACES))
@@ -44,23 +81,24 @@ class SecurityTests(unittest.TestCase):
                                  'Synthetic data', parse_identity_payload(identity_payload()),
                                  SecurityAssessment())
         with tempfile.TemporaryDirectory() as directory:
-            pdf_path = Path(directory) / 'report.pdf'
-            generator.save(str(pdf_path), report)
-            self.assertTrue(pdf_path.read_bytes().startswith(b'%PDF-'))
-            json_path = Path(directory) / 'reports' / 'ethernetip' / 'report.json'
-            generator.save(str(json_path), report)
-            self.assertEqual(json.loads(json_path.read_text(encoding='utf-8')), report)
+            path = Path(directory) / 'report.pdf'
+            generator.save(str(path), report)
+            self.assertTrue(path.read_bytes().startswith(b'%PDF-'))
         with patch('reports.pdf.SimpleDocTemplate') as document:
-            generator.save('report.pdf', report)
+            generator.save('report.pdf', report, include_packet_evidence=False)
         story = document.return_value.build.call_args.args[0]
-        content = '\n'.join(item.getPlainText() for item in story if hasattr(item, 'getPlainText'))
+        content = story_text(story)
         self.assertIn('SYNTHETIC SAMPLE DATA', content)
         self.assertIn('Lab PLC', content)
-        self.assertIn('No timed live operation is recorded', content)
-        self.assertIn('ETH-ENUM-001', content)
-        self.assertIn('ETH-LOG-004', content)
+        self.assertIn('No live test suite', content)
+        self.assertNotIn('ETH-ENUM-001', content)
+        self.assertNotIn('ETH-LOG-004', content)
+        self.assertNotIn('Full workbook mapping', content)
         self.assertIn('Abbreviations', content)
-        self.assertIn('CIP: Common Industrial Protocol', content)
+        self.assertIn('Common Industrial Protocol', content)
+        self.assertLess(content.index('Run summary'), content.index('Abbreviations'))
+        self.assertNotIn('Attack surface reviews', content)
+        self.assertNotIn('Electronic Data Sheet', content)
         self.assertEqual(report['scope']['mode'], 'sample')
         self.assertFalse(report['scope']['authorization_attested'])
         self.assertEqual(len(report['attack_surface_reviews']), len(SURFACES))
@@ -75,24 +113,88 @@ class SecurityTests(unittest.TestCase):
             run = LiveTestRunner().run('192.0.2.10', 'Lab / ticket', True, case_id='CIP-01')
         generator = ReportGenerator()
         report = generator.build('192.0.2.10', 'Lab / ticket', True, 'live', run['outcome'],
-                                 [], SecurityAssessment(), run['started_at_utc'], live_run=run)
+                                 [], SecurityAssessment(), run['started_at_utc'], live_run=run,
+                                 profile=SecurityProfile('Lab access policy', '192.0.2.10', 'Approved test requirement',
+                                                         'Isolated VLAN', {'CIP-01': 'deny'}))
         with patch('reports.pdf.SimpleDocTemplate') as document:
-            generator.save('report.pdf', report)
+            generator.save('report.pdf', report, include_packet_evidence=False)
         story = document.return_value.build.call_args.args[0]
-        content = '\n'.join(item.getPlainText() for item in story if hasattr(item, 'getPlainText'))
+        content = story_text(story)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'live-report.pdf'
+            generator.save(str(path), report)
+            page_count = len(re.findall(rb'/Type /Page\b', path.read_bytes()))
+        self.assertLessEqual(page_count, 6)
         self.assertIn(run['started_at_utc'], content)
         self.assertIn(run['completed_at_utc'], content)
         self.assertIn('CIP-01 - Identity instance 1 / vendor_id', content)
-        self.assertIn('Status: observed', content)
-        self.assertIn('Status: not_run', content)
-        self.assertIn('ETH-ENUM-001', content)
-        self.assertIn('partial_live_read_only', content)
+        self.assertIn('PASS', content)
+        self.assertIn('OBSERVED', content)
+        self.assertNotIn('Reproduction', content)
+        self.assertNotIn('CIP-02 - Identity instance 1 / device_type', content)
+        self.assertNotIn('ETH-ENUM-001', content)
+        self.assertNotIn('Full workbook mapping', content)
         self.assertIn(run['evidence_sha256'], content)
-        self.assertIn(run['exchanges'][0]['request_hex'], content)
+        self.assertNotIn(run['exchanges'][0]['request_hex'], content)
+        with patch('reports.pdf.SimpleDocTemplate') as document:
+            generator.save('report.pdf', report, include_packet_evidence=True)
+        evidence_story = document.return_value.build.call_args.args[0]
+        evidence_content = story_text(evidence_story)
+        self.assertIn('Packet evidence appendix', evidence_content)
+        self.assertIn('offset / hex / ASCII', evidence_content)
+        self.assertIn('No response expected.', evidence_content)
+        self.assertIn('ENIP-04', evidence_content)
+        self.assertIn(' '.join(run['exchanges'][0]['request_hex'][i:i + 2].upper()
+                               for i in range(0, 32, 2)), evidence_content)
+        self.assertTrue(all(part.style.fontSize >= 9.5 for part in evidence_story
+                            if isinstance(part, Preformatted)))
+        self.assertIn('Policy Violation', content)
+        self.assertIn('Approved test requirement', content)
+        self.assertIn('Isolated VLAN', content)
+        self.assertIn('not a confirmed device vulnerability', content)
 
     def test_report_rejects_unsupported_extension(self):
         with self.assertRaisesRegex(ValueError, 'pdf or .json extension'):
             ReportGenerator().save('report.txt', {})
+
+    def test_connection_failure_is_not_repeated_for_every_test(self):
+        from modules.live_tests import LiveTestRunner
+
+        with patch('core.connection.socket.create_connection', side_effect=TimeoutError('timed out')):
+            run = LiveTestRunner().run('192.0.2.10', 'Lab / ticket', True)
+        report = ReportGenerator().build('192.0.2.10', 'Lab / ticket', True, 'live',
+                                         f"Live suite incomplete | {run['stop_reason']}",
+                                         [], SecurityAssessment(), run['started_at_utc'], live_run=run)
+        with patch('reports.pdf.SimpleDocTemplate') as document:
+            ReportGenerator().save('report.pdf', report)
+        content = story_text(document.return_value.build.call_args.args[0])
+        self.assertEqual(content.count(run['stop_reason']), 1)
+        self.assertIn('ENIP-01', content)
+        self.assertIn('CIP-07', content)
+        self.assertIn('SKIPPED', content)
+        self.assertNotIn('Packet evidence appendix', content)
+
+    def test_hex_ascii_and_limited_result_classifications(self):
+        from reports.pdf import _hex_ascii_lines, _result_label
+
+        self.assertEqual(_hex_ascii_lines('00413c3e267f')[0],
+                         '00000000  00 41 3C 3E 26 7F                                |.A<>&.|')
+        self.assertTrue(_hex_ascii_lines('00' * 17)[1].startswith('00000010'))
+        cases = [
+            ({'id': 'CIP-01', 'status': 'observed'}, 'PASS'),
+            ({'id': 'ENIP-05', 'status': 'observed'}, 'OBSERVED'),
+            ({'id': 'FUZ-01', 'status': 'observed'}, 'OBSERVED'),
+            ({'id': 'WRITE-01', 'status': 'observed', 'write_attempted': True,
+              'readback_verified': True}, 'PASS'),
+            ({'id': 'WRITE-01', 'status': 'observed'}, 'OBSERVED'),
+            ({'id': 'CIP-01', 'status': 'protocol_anomaly'}, 'FAIL'),
+            ({'id': 'CIP-01', 'status': 'not_run'}, 'SKIPPED'),
+            ({'id': 'CIP-01', 'status': 'access_denied'}, 'ACCESS DENIED'),
+            ({'id': 'CIP-01', 'status': 'inconclusive'}, 'INCONCLUSIVE'),
+        ]
+        for item, expected in cases:
+            with self.subTest(item=item):
+                self.assertEqual(_result_label(item), expected)
 
     def test_pdf_preserves_unsupported_unicode_as_escaped_text(self):
         report = ReportGenerator().build('192.0.2.10', 'Lab \u0915 / ticket', False, 'sample',
@@ -100,7 +202,7 @@ class SecurityTests(unittest.TestCase):
         with patch('reports.pdf.SimpleDocTemplate') as document:
             ReportGenerator().save('report.pdf', report)
         story = document.return_value.build.call_args.args[0]
-        content = '\n'.join(item.getPlainText() for item in story if hasattr(item, 'getPlainText'))
+        content = story_text(story)
         self.assertIn(r'Lab \u0915 / ticket', content)
         self.assertIn('Unicode escapes', content)
 

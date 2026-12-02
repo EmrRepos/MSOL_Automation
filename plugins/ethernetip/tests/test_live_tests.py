@@ -82,6 +82,32 @@ class LiveSuiteTests(unittest.TestCase):
                         self.assertEqual(result['status'], 'not_run')
                         self.assertEqual(result['detail'], 'Not selected for this run.')
 
+    def test_list_identity_accepts_device_zero_sender_context(self):
+        device = DeviceSocket()
+        original_send = device.sendall
+        captured_payload = bytes.fromhex(
+            '01000c00350001000002af12a9fef146000000000000000092032b004800030100'
+            '0096450b00133537303020436f72696f6c6973204d6574657203'
+        )
+
+        def respond_with_captured_identity(request):
+            original_send(request)
+            command, _, session, status, _, options = HEADER.unpack(request[:24])
+            if command == 0x0063:
+                device.buffer = HEADER.pack(
+                    command, len(captured_payload), session, status, bytes(8), options
+                ) + captured_payload
+
+        with patch.object(device, 'sendall', side_effect=respond_with_captured_identity), patch(
+            'core.connection.socket.create_connection', return_value=device
+        ):
+            run = LiveTestRunner().run('192.0.2.10', 'Lab', True)
+
+        self.assertEqual(HEADER.unpack(device.requests[0][:24])[4], bytes(8))
+        self.assertEqual(run['outcome'], 'completed')
+        self.assertTrue(all(result['status'] == 'observed' for result in run['test_results']))
+        self.assertEqual(len(device.commands), 12)
+
     def test_unavailable_session_makes_selected_case_incomplete(self):
         device = DeviceSocket()
         original_send = device.sendall
@@ -141,6 +167,8 @@ class LiveSuiteTests(unittest.TestCase):
         with patch('core.connection.socket.create_connection', side_effect=TimeoutError('timed out')):
             run = LiveTestRunner().run('192.0.2.10', 'Lab', True)
         self.assertEqual(run['outcome'], 'incomplete')
+        self.assertIn('TCP connection to 192.0.2.10:44818 timed out', run['stop_reason'])
+        self.assertIn('before any test request was sent', run['stop_reason'])
         self.assertEqual(run['exchanges'], [])
         self.assertTrue(all(result['status'] == 'not_run' for result in run['test_results']))
 

@@ -13,6 +13,7 @@ from core.session import SessionManager
 from modules.discovery import parse_identity_payload, validate_target
 from modules.fuzz_tests import FUZZ_CASES, FuzzTestRunner
 from modules.test_plan import baseline_coverage
+from modules.write_tests import WRITE_CASES
 
 
 ATTRIBUTE_NAMES = {1: 'vendor_id', 2: 'device_type', 3: 'product_code', 4: 'revision',
@@ -32,7 +33,7 @@ COVERAGE_GAPS = (
     ('Vendor objects, tags and assemblies', 'requires_device_profile', 'Requires EDS/vendor service documentation.'),
     ('Authorization and negative-access assertions', 'requires_device_profile', 'Requires expected ACLs and approved client identities.'),
     ('CIP Security TLS/DTLS and certificates', 'manual_review', 'No secure transport handshake is implemented.'),
-    ('Write, reset, controller mode and firmware services', 'excluded', 'Can change physical process state.'),
+    ('Process writes, reset, controller mode and firmware services', 'excluded', 'Can change physical process state.'),
     ('Additional fuzzing and resource exhaustion', 'not_implemented', 'Only the separately enabled bounded CIP fuzz cases are implemented; flooding is excluded.'),
     ('CIP Safety, Motion, Sync and other profiles', 'not_implemented', 'Requires applicable device/profile specifications.'),
     ('CVE applicability and firmware matching', 'manual_review', 'Identity revision is not sufficient evidence.'),
@@ -50,6 +51,10 @@ def coverage_matrix() -> list[dict]:
               + [{'id': identifier, 'area': title, 'coverage': 'implemented_live_fuzz',
                   'limits': 'Separate opt-in fuzz suite; a response is not a security verdict.'}
                  for identifier, title, _ in FUZZ_CASES]
+              + [{'id': identifier, 'area': title, 'coverage': 'implemented_live_write_denial',
+                  'limits': 'Separate isolated-bench opt-in only. Sends the validated original Identity value; '
+                            'no process/configuration writes or arbitrary addresses.'}
+                 for identifier, title, _ in WRITE_CASES]
               + [{'id': f'GAP-{index:02}', 'area': area, 'coverage': coverage, 'limits': limits}
                  for index, (area, coverage, limits) in enumerate(COVERAGE_GAPS, 1)])
     matrix.extend(baseline_coverage())

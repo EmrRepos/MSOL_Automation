@@ -1,44 +1,29 @@
 import json
-import textwrap
+import re
 from xml.sax.saxutils import escape
 
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER
 from reportlab.lib.pagesizes import A4
-from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
+from reportlab.platypus import PageBreak, Paragraph, Preformatted, SimpleDocTemplate, Spacer, Table, TableStyle
 
 
 ABBREVIATIONS = (
-    ('ACD', 'Address Conflict Detection'),
-    ('ACL', 'Access Control List'),
+    ('ASCII', 'American Standard Code for Information Interchange'),
     ('CIP', 'Common Industrial Protocol'),
     ('CISA', 'Cybersecurity and Infrastructure Security Agency'),
     ('CLI', 'Command-line interface'),
     ('CPF', 'Common Packet Format'),
     ('CVE', 'Common Vulnerabilities and Exposures'),
-    ('DoS', 'Denial of Service'),
     ('DTLS', 'Datagram Transport Layer Security'),
-    ('EDS', 'Electronic Data Sheet'),
-    ('EIP / ENIP / EtherNet/IP', 'EtherNet Industrial Protocol'),
+    ('ENIP', 'EtherNet/IP encapsulation test identifier'),
     ('FUZ', 'Fuzz test identifier'),
-    ('HTTP / HTTPS', 'Hypertext Transfer Protocol / HTTP Secure'),
-    ('ICS / OT', 'Industrial Control Systems / Operational Technology'),
-    ('IEC', 'International Electrotechnical Commission'),
-    ('I/O', 'Input / Output'),
-    ('IP / IPv4', 'Internet Protocol / Internet Protocol version 4'),
-    ('IT', 'Information Technology'),
-    ('JSON', 'JavaScript Object Notation'),
     ('NIST', 'National Institute of Standards and Technology'),
     ('ODVA', 'ODVA, the industrial automation standards organization'),
-    ('PDF', 'Portable Document Format'),
-    ('PLC', 'Programmable Logic Controller'),
     ('SHA-256', 'Secure Hash Algorithm, 256-bit'),
-    ('SNMP', 'Simple Network Management Protocol'),
-    ('SRS', 'System Requirements Specification'),
-    ('SSH', 'Secure Shell'),
-    ('TCP / UDP', 'Transmission Control Protocol / User Datagram Protocol'),
+    ('TCP', 'Transmission Control Protocol'),
     ('TLS', 'Transport Layer Security'),
     ('UTC', 'Coordinated Universal Time'),
     ('VLAN', 'Virtual Local Area Network'),
@@ -61,144 +46,403 @@ def _value(value) -> str:
 
 def _footer(canvas, document) -> None:
     canvas.saveState()
-    canvas.setFont('Helvetica', 8)
+    canvas.setFont('Helvetica', 9)
     canvas.drawRightString(A4[0] - 18 * mm, 12 * mm, f'Page {document.page}')
     canvas.restoreState()
 
 
-def save_pdf(path: str, report: dict) -> None:
+def _result_label(item: dict) -> str:
+    status = item['status']
+    if status == 'not_run':
+        return 'SKIPPED'
+    if status == 'protocol_anomaly':
+        return 'FAIL'
+    if status == 'observed':
+        identifier = item['id']
+        if identifier.startswith('CIP-') or identifier in ('ENIP-01', 'ENIP-02', 'ENIP-03', 'ENIP-04'):
+            return 'PASS'
+        if identifier.startswith('WRITE-') and item.get('write_attempted') and item.get('readback_verified'):
+            return 'PASS'
+        return 'OBSERVED'
+    return status.replace('_', ' ').upper()
+
+
+def _hex_ascii_lines(value: str) -> list[str]:
+    data = bytes.fromhex(value)
+    lines = []
+    for offset in range(0, len(data), 16):
+        chunk = data[offset:offset + 16]
+        hexadecimal = ' '.join(f'{byte:02X}' for byte in chunk)
+        ascii_text = ''.join(chr(byte) if 32 <= byte <= 126 else '.' for byte in chunk)
+        lines.append(f'{offset:08X}  {hexadecimal:<47}  |{ascii_text}|')
+    return lines
+
+
+def save_pdf(path: str, report: dict, *, include_packet_evidence: bool = True) -> None:
     styles = getSampleStyleSheet()
     styles['Title'].textColor = colors.HexColor('#075c73')
     styles['Title'].alignment = TA_CENTER
     styles['Heading1'].textColor = colors.HexColor('#075c73')
-    styles['BodyText'].spaceAfter = 4
+    styles['Heading1'].spaceBefore = 5
+    styles['Heading1'].spaceAfter = 4
+    styles['Heading2'].spaceBefore = 3
+    styles['Heading2'].spaceAfter = 2
+    styles.add(ParagraphStyle(name='Compact', parent=styles['BodyText'], fontSize=9.5,
+                              leading=12, spaceAfter=1))
+    styles.add(ParagraphStyle(name='Small', parent=styles['BodyText'], fontSize=9.5,
+                              leading=12, spaceAfter=0))
+    styles.add(ParagraphStyle(name='SmallBold', parent=styles['BodyText'], fontName='Helvetica-Bold',
+                              fontSize=9.5, leading=12, spaceAfter=0))
+    styles.add(ParagraphStyle(name='PacketHex', parent=styles['Code'], fontName='Courier',
+                              fontSize=9.5, leading=12, spaceAfter=0))
+    styles.add(ParagraphStyle(name='TableHeader', parent=styles['BodyText'], fontName='Helvetica-Bold',
+                              textColor=colors.white, fontSize=9.5, leading=12, spaceAfter=0))
     document = SimpleDocTemplate(path, pagesize=A4, leftMargin=18 * mm, rightMargin=18 * mm,
                                  topMargin=16 * mm, bottomMargin=18 * mm)
     story = []
 
-    def text(value, style='BodyText'):
+    def paragraph(value, style='Compact'):
         content = escape(_value(value)).replace('\n', '<br/>')
-        story.append(Paragraph(content or ' ', styles[style]))
+        return Paragraph(content or ' ', styles[style])
+
+    def text(value, style='Compact'):
+        story.append(paragraph(value, style))
 
     def heading(value):
         text(value, 'Heading1')
 
-    def field(name, value):
-        text(f'{name}: {_value(value)}')
+    def compact_table(data, widths, statuses=None):
+        table = Table(data, colWidths=widths, repeatRows=1, hAlign='LEFT')
+        commands = [
+            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#075c73')),
+            ('GRID', (0, 0), (-1, -1), 0.35, colors.HexColor('#cbd5da')),
+            ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+            ('LEFTPADDING', (0, 0), (-1, -1), 4),
+            ('RIGHTPADDING', (0, 0), (-1, -1), 4),
+            ('TOPPADDING', (0, 0), (-1, -1), 3),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
+        ]
+        for row in range(1, len(data)):
+            commands.append(('BACKGROUND', (0, row), (-1, row),
+                             colors.white if row % 2 else colors.HexColor('#f2f6f7')))
+        status_styles = {
+            'observed': ('#e4f2e9', '#245b39'),
+            'recorded': ('#e5f1f8', '#075c73'),
+            'protocol_anomaly': ('#fbe5e5', '#8f1d1d'),
+            'inconclusive': ('#fff1d6', '#805000'),
+            'unsupported': ('#fff1d6', '#805000'),
+            'access_denied': ('#fff1d6', '#805000'),
+            'not_run': ('#edf0f2', '#505d64'),
+            'policy_violation': ('#fbe5e5', '#8f1d1d'),
+            'matches_expectation': ('#e4f2e9', '#245b39'),
+            'needs_review': ('#fff1d6', '#805000'),
+            'not_assessed': ('#edf0f2', '#505d64'),
+        }
+        for row, status in (statuses or {}).items():
+            fill, foreground = status_styles.get(status, status_styles['not_run'])
+            commands.extend((
+                ('BACKGROUND', (0, row), (-1, row), colors.HexColor(fill)),
+                ('TEXTCOLOR', (1, row), (1, row), colors.HexColor(foreground)),
+            ))
+        table.setStyle(TableStyle(commands))
+        return table
 
-    def fields(values, omitted=()):
-        for key, value in values.items():
-            if key not in omitted:
-                field(key.replace('_', ' ').capitalize(), value)
+    def key_value_table(rows, widths):
+        data = [[paragraph(label, 'SmallBold'), paragraph(value, 'Small'),
+                 paragraph(label2, 'SmallBold'), paragraph(value2, 'Small')]
+                for label, value, label2, value2 in rows]
+        table = Table(data, colWidths=widths, hAlign='LEFT')
+        table.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (0, -1), colors.HexColor('#e8eff2')),
+            ('BACKGROUND', (2, 0), (2, -1), colors.HexColor('#e8eff2')),
+            ('GRID', (0, 0), (-1, -1), 0.35, colors.HexColor('#cbd5da')),
+            ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+            ('LEFTPADDING', (0, 0), (-1, -1), 4),
+            ('RIGHTPADDING', (0, 0), (-1, -1), 4),
+            ('TOPPADDING', (0, 0), (-1, -1), 3),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
+        ]))
+        return table
+
+    def abbreviated_table(abbreviations):
+        rows = [[paragraph('Abbreviation', 'TableHeader'), paragraph('Meaning', 'TableHeader'),
+                 paragraph('Abbreviation', 'TableHeader'), paragraph('Meaning', 'TableHeader')]]
+        for index in range(0, len(abbreviations), 2):
+            first = abbreviations[index]
+            second = abbreviations[index + 1] if index + 1 < len(abbreviations) else ('', '')
+            rows.append([paragraph(first[0], 'SmallBold'), paragraph(first[1], 'Small'),
+                         paragraph(second[0], 'SmallBold'), paragraph(second[1], 'Small')])
+        table = Table(rows, colWidths=[document.width * 0.14, document.width * 0.36,
+                                       document.width * 0.14, document.width * 0.36],
+                      repeatRows=1, hAlign='LEFT')
+        commands = [
+            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#075c73')),
+            ('GRID', (0, 0), (-1, -1), 0.35, colors.HexColor('#cbd5da')),
+            ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+            ('LEFTPADDING', (0, 0), (-1, -1), 3),
+            ('RIGHTPADDING', (0, 0), (-1, -1), 3),
+            ('TOPPADDING', (0, 0), (-1, -1), 2),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 2),
+        ]
+        for row in range(1, len(rows)):
+            commands.append(('BACKGROUND', (0, row), (-1, row),
+                             colors.white if row % 2 else colors.HexColor('#f2f6f7')))
+        table.setStyle(TableStyle(commands))
+        return table
 
     text('EtherNet/IP Assessment Report', 'Title')
-    text('Observations are not automatic security, vulnerability, or compliance verdicts.')
-    text('Characters outside the report font are shown as Unicode escapes to preserve their values.')
+    text('Results describe the specific checks performed, not overall device security. '
+         'Unsupported characters are shown as Unicode escapes.')
     scope = report['scope']
     run = report['live_test_run']
+    heading('Run summary')
+    selected_cases = []
+    if run:
+        selected_cases = (run.get('selected_cases') or
+                          ([run['selected_case']] if run.get('selected_case') else []))
+    if not selected_cases:
+        selection = 'All tests in this suite' if run else 'No live test suite'
+    elif len(selected_cases) <= 4:
+        selection = ', '.join(selected_cases)
+    else:
+        selection = f'{len(selected_cases)} selected tests'
+    summary_rows = [
+        ('Target', scope['target'], 'Mode', scope['mode']),
+        ('Operator / scope', scope['operator_and_scope'], 'Outcome', scope['outcome']),
+        ('Transport', scope['transport'], 'Tests', selection),
+        ('Started (UTC)', run.get('started_at_utc') if run else scope.get('observed_at_utc'),
+         'Completed (UTC)', run.get('completed_at_utc') if run else scope.get('completed_at_utc')),
+        ('Duration', f"{run.get('elapsed_ms')} ms" if run else 'Not available', '', ''),
+    ]
+    story.append(key_value_table(summary_rows, [document.width * 0.16, document.width * 0.34,
+                                                  document.width * 0.16, document.width * 0.34]))
+    if run and run.get('stop_reason') and run['stop_reason'] not in scope['outcome']:
+        text(f"Stop reason: {run['stop_reason']}")
+    if run and run['suite'] == 'bounded-identity-write-denial-v1':
+        text('LIVE WRITE-DENIAL CHECKS - operator attested isolated bench and separate write authorization. '
+             'Only existing Identity values are sent back. No process or arbitrary configuration writes.')
+        if run['device_state_unverified']:
+            text('WARNING: Post-write metadata state is unverified. Inspect the device; no automatic recovery was attempted.')
 
-    heading('Assessment and timestamps')
-    field('Generated at (UTC)', report['generated_at_utc'])
-    field('Start (UTC)', run.get('started_at_utc') if run else scope.get('observed_at_utc'))
-    field('Stop after completion or cleanup (UTC)', run.get('completed_at_utc') if run else scope.get('completed_at_utc'))
-    if not run and not scope.get('observed_at_utc'):
-        text('No timed live operation is recorded for this assessment.')
-    fields(scope, omitted=('observed_at_utc', 'completed_at_utc'))
     if scope['mode'] == 'sample':
-        text('SYNTHETIC SAMPLE DATA: not evidence from a real device.')
+        text('SYNTHETIC SAMPLE DATA - not evidence from a real device.')
+    abbreviation_position = len(story)
 
+    device_position = len(story)
     heading('Device details')
-    if not report['identities']:
-        text('No device identity was obtained; device details are unavailable.')
+    device_rows = []
     for index, identity in enumerate(report['identities'], 1):
-        text(f'Device identity {index}', 'Heading2')
-        fields(identity)
+        for key, value in identity.items():
+            device_rows.append((f'Identity {index} / {key.replace("_", " ")}', value))
     if run and run.get('attribute_values'):
-        text('Identity attributes obtained by CIP reads', 'Heading2')
-        fields(run['attribute_values'])
+        identity = report['identities'][0] if len(report['identities']) == 1 else {}
+        device_rows.extend((f'CIP read / {key.replace("_", " ")}', value)
+                           for key, value in run['attribute_values'].items()
+                           if key not in identity or identity[key] != value)
+    if device_rows:
+        rows = []
+        for index in range(0, len(device_rows), 2):
+            first = device_rows[index]
+            second = device_rows[index + 1] if index + 1 < len(device_rows) else ('', '')
+            rows.append((first[0], first[1], second[0], second[1]))
+        story.append(key_value_table(rows, [document.width * 0.20, document.width * 0.30,
+                                             document.width * 0.20, document.width * 0.30]))
+    else:
+        text('No device identity was obtained.')
+    device_story = story[device_position:]
+    del story[device_position:]
 
     heading('Test results')
     if not run:
-        text('No live test suite results are available for this assessment.')
+        text('No live test suite results are available.')
     else:
-        field('Suite', run['suite'])
-        field('Run outcome', run['outcome'])
-        field('Stop reason', run.get('stop_reason'))
-        field('Duration (ms)', run.get('elapsed_ms'))
-        field('Selected cases', run.get('selected_cases') or run.get('selected_case') or 'Full suite')
-        field('Supporting cases', run.get('supporting_cases', []))
-        if 'fuzz_authorization_attested' in run:
-            field('Fuzz authorization attested', run['fuzz_authorization_attested'])
-        field('Limits', run.get('limits'))
-        for result in run['test_results']:
-            text(f"{result['id']} - {result['title']}", 'Heading2')
-            field('Status', result['status'])
-            field('Detail', result['detail'])
-            fields(result, omitted=('id', 'title', 'status', 'detail'))
+        if selected_cases:
+            included_ids = set(selected_cases) | set(run.get('supporting_cases', []))
+            results = [item for item in run['test_results'] if item['id'] in included_ids]
+        else:
+            results = run['test_results']
+        text('PASS: the specific protocol check met its criteria. FAIL: an unexpected protocol result needs '
+             'review, not a confirmed vulnerability. OBSERVED: response or action recorded without a pass/fail '
+             'criterion. SKIPPED: not run. None establishes overall security.', 'Small')
+        test_rows = [[paragraph('Test', 'TableHeader'), paragraph('Result', 'TableHeader'),
+                      paragraph('Details', 'TableHeader')]]
+        shared_not_run = (run.get('stop_reason') if run.get('stop_reason') and not run.get('exchanges')
+                          else None)
+        status_rows = {}
+        for item in results:
+            status = item['status']
+            label = _result_label(item)
+            details = item['detail']
+            if shared_not_run and status == 'not_run' and details == shared_not_run:
+                details = 'See run outcome.'
+            extra = []
+            if 'value' in item:
+                extra.append(f"Value: {item['value']}")
+            if 'general_status' in item:
+                extra.append(f"CIP status: {item['general_status']}")
+            if extra:
+                details = f"{details} {'; '.join(extra)}"
+            test_rows.append([paragraph(f"{item['id']} - {item['title']}", 'Small'),
+                              paragraph(label, 'SmallBold'),
+                              paragraph(details, 'Small')])
+            status_rows[len(test_rows) - 1] = 'recorded' if label == 'OBSERVED' else status
+        story.append(compact_table(test_rows, [document.width * 0.35, document.width * 0.18,
+                                               document.width * 0.47], status_rows))
         if run.get('consistency_observations'):
-            text('Identity consistency observations', 'Heading2')
+            heading('Identity consistency observations')
             for item in run['consistency_observations']:
-                fields(item)
-                story.append(Spacer(1, 3 * mm))
+                text(f"{item['field']}: {item['list_identity_value']} / {item['cip_value']} "
+                     f"- {item['classification']}", 'Small')
 
-    heading('Spreadsheet cases and coverage')
-    text('Coverage describes what is implemented, not a pass/fail result. Related runnable '
-         'tests may cover only part of a spreadsheet case.')
-    results = {item['id']: item['status'] for item in run['test_results']} if run else {}
-    for item in report['coverage_matrix']:
-        if not item.get('source'):
-            continue
-        text(f"{item['id']} - {item['area']}", 'Heading2')
-        field('Coverage', item['coverage'])
-        field('Category', item['category'])
-        field('SRS mapping', item['srs_mapping'])
-        field('EtherNet/IP object', item['cip_object'])
-        field('Related runnable tests', item['related_live_tests'])
-        if item['related_live_tests']:
-            field('Related test statuses', {key: results.get(key, 'not_run') for key in item['related_live_tests']})
-        field('Limitations', item['limits'])
-
-    heading('Other coverage and limitations')
-    for item in report['coverage_matrix']:
-        if not item.get('source'):
-            text(f"{item['id']} - {item['area']}: {item['coverage']} | {item['limits']}")
-    for limitation in report['limitations']:
-        text(limitation)
+    story.extend(device_story)
+    policy = report['security_policy']
+    if not policy['profile']:
+        text('Read-access security expectations were not assessed; no approved access rules were supplied. '
+             'Identity reads and successful session registration are not security bugs by themselves.', 'Small')
+    else:
+        heading('Read-access security policy')
+        profile = policy['profile']
+        text(f"Profile: {profile['name']} | Policy reference: {profile['policy_reference']}", 'Small')
+        text(f"Operator-declared source network: {profile['network_vantage']}", 'Small')
+        policy_rows = [[paragraph('Test / expected access', 'TableHeader'),
+                        paragraph('Assessment', 'TableHeader'), paragraph('Evidence interpretation', 'TableHeader')]]
+        policy_statuses = {}
+        for check in policy['checks']:
+            if check['expected_access'] == 'unspecified':
+                continue
+            policy_rows.append([paragraph(f"{check['test_id']} / {check['expected_access']}", 'Small'),
+                                paragraph(check['status'].replace('_', ' ').title(), 'SmallBold'),
+                                paragraph(check['detail'], 'Small')])
+            policy_statuses[len(policy_rows) - 1] = check['status']
+        story.append(compact_table(policy_rows, [document.width * 0.22, document.width * 0.24,
+                                                document.width * 0.54], policy_statuses))
+    if policy['profile']:
+        text(policy['limitations'], 'Small')
 
     heading('Observations and developer review candidates')
     if not report['observations'] and not report['developer_review_candidates']:
         text('None recorded. This does not establish that the target is secure.')
-    for item in report['observations'] + report['developer_review_candidates']:
-        fields(item)
-        story.append(Spacer(1, 3 * mm))
+    for item in report['observations']:
+        text(item['classification'], 'SmallBold')
+        text(item['summary'])
+        text(item['limits'], 'Small')
+    for item in report['developer_review_candidates']:
+        text(f"{item.get('test_id', 'Review')} - {item['classification']}", 'SmallBold')
+        text(f"Observed: {item.get('actual', 'Not available')}")
+        text(f"Next: {item.get('next_action', 'Review evidence and document the outcome.')}", 'Small')
 
-    heading('Attack surface reviews')
-    for item in report['attack_surface_reviews']:
-        text(f"{item['identifier']} - {item['title']}", 'Heading2')
-        fields(item, omitted=('identifier', 'title'))
+    reviewed = [item for item in report['attack_surface_reviews'] if item['status'] != 'Not assessed']
+    if reviewed:
+        heading('Attack surface reviews')
+        review_rows = [[paragraph('Area', 'TableHeader'), paragraph('Decision', 'TableHeader'),
+                        paragraph('Evidence / rationale', 'TableHeader')]]
+        for item in reviewed:
+            review_rows.append([paragraph(f"{item['identifier']} - {item['title']}", 'Small'),
+                                paragraph(item['status'], 'SmallBold'),
+                                paragraph(item['evidence'], 'Small')])
+        story.append(compact_table(review_rows, [document.width * 0.36, document.width * 0.20,
+                                                  document.width * 0.44]))
 
-    heading('Packet evidence')
-    if not run or not run['exchanges']:
-        text('No packet exchange evidence was recorded.')
-    else:
-        field('Evidence SHA-256', run.get('evidence_sha256'))
-        text('The digest is not a digital signature. Packet bytes are sensitive evidence.')
+    if run and run['exchanges']:
+        text(f"Packet evidence SHA-256: {run.get('evidence_sha256')}", 'Small')
+        text('Digest is not a signature. Packet bytes are sensitive evidence.', 'Small')
+
+    text('A timeout, denial, or skipped test is inconclusive, not proof of security.', 'Small')
+
+    if include_packet_evidence and run and run['exchanges']:
+        story.append(PageBreak())
+        heading('Packet evidence appendix')
+        text('Hex shows the recorded bytes; ASCII shows printable characters only. '
+             'A dot represents a non-printable byte. Request bytes may have been attempted but not fully sent.',
+             'Small')
         for index, exchange in enumerate(run['exchanges']):
-            text(f'Exchange {index}', 'Heading2')
-            for key, value in exchange.items():
-                if key in ('request_hex', 'response_hex') and value:
-                    text(f"{key.replace('_', ' ').capitalize()}:")
-                    for part in textwrap.wrap(value, width=96):
-                        text(part)
-                else:
-                    field(key.replace('_', ' ').capitalize(), value)
+            related = [item['id'] for item in run['test_results'] if index in item.get('exchange_indices', [])]
+            tests = ', '.join(related) if related else 'Session/support'
+            text(f"Exchange {index} - {tests} - {exchange.get('command', 'Unknown command')} - "
+                 f"{exchange.get('elapsed_ms', 'n/a')} ms", 'SmallBold')
+            text(f"UTC: {exchange.get('timestamp_utc', 'Not available')} | "
+                 f"Error: {exchange.get('error') or 'None'}", 'Small')
+            for key in ('request_hex', 'response_hex'):
+                value = exchange.get(key)
+                if value:
+                    label = 'Request (sent or attempted)' if key == 'request_hex' else 'Response received'
+                    text(f'{label} ({len(bytes.fromhex(value))} bytes) - offset / hex / ASCII:', 'Small')
+                    for line in _hex_ascii_lines(value):
+                        story.append(Preformatted(line, styles['PacketHex']))
+                elif key == 'response_hex':
+                    text('Response: ' + ('No response expected.' if exchange.get('response_expected') is False
+                                         else 'No response bytes recorded.'), 'Small')
+            story.append(Spacer(1, 2))
 
-    heading('Reproduction and references')
-    fields(report['reproduction'])
-    fields(report['references'])
+    def plain_text(items):
+        pieces = []
+        for item in items:
+            if isinstance(item, Table):
+                pieces.append(plain_text(item._cellvalues))
+            elif isinstance(item, (list, tuple)):
+                pieces.append(plain_text(item))
+            elif isinstance(item, Paragraph):
+                pieces.append(item.getPlainText())
+        return '\n'.join(pieces)
 
-    heading('Abbreviations')
-    for abbreviation, meaning in ABBREVIATIONS:
-        field(abbreviation, meaning)
+    content = plain_text(story)
+    used = [(term, meaning) for term, meaning in ABBREVIATIONS
+            if re.search(r'(?<![A-Za-z0-9])' + re.escape(term) + r'(?![A-Za-z0-9])', content)]
+    if used:
+        story[abbreviation_position:abbreviation_position] = [
+            paragraph('Abbreviations', 'Heading1'), abbreviated_table(used), Spacer(1, 4)]
 
     document.build(story, onFirstPage=_footer, onLaterPages=_footer)
+
+
+def save_write_simulation_pdf(path: str, simulation: dict) -> None:
+    styles = getSampleStyleSheet()
+    styles.add(ParagraphStyle(name='SimulationCell', parent=styles['BodyText'], fontSize=8, leading=10))
+    document = SimpleDocTemplate(path, pagesize=A4, leftMargin=18 * mm, rightMargin=18 * mm,
+                                 topMargin=16 * mm, bottomMargin=18 * mm)
+
+    def paragraph(value):
+        return Paragraph(escape(_value(value)), styles['SimulationCell'])
+
+    story = [
+        Paragraph('Offline Write-Test Simulation', styles['Title']),
+        paragraph(simulation['notice']), Spacer(1, 8),
+        paragraph(simulation['scope']),
+        paragraph(f"Started (UTC): {simulation['started_at_utc']}"),
+        paragraph(f"Completed (UTC): {simulation['completed_at_utc']}"),
+        paragraph('All operations below are simulated memory changes, not real-device security findings.'),
+        Spacer(1, 8),
+    ]
+    rows = [[paragraph('Scenario'), paragraph('Simulation result'), paragraph('Value / restoration')]]
+    for result in simulation['results']:
+        rows.append([
+            paragraph(f"{result['id']} - {result['title']}"),
+            paragraph(f"Expected access: {result['expected_access']}; result: {result['outcome']}"),
+            paragraph(f"Original: {result['original_value']}; requested: {result['test_value']}; "
+                      f"read-back: {result['observed_value']}; final: {result['final_value']}; "
+                      f"restoration: {result['restoration']}"),
+        ])
+    table = Table(rows, colWidths=[document.width * 0.35, document.width * 0.30,
+                                   document.width * 0.35], repeatRows=1, hAlign='LEFT')
+    commands = [('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#dceaf0')),
+                ('GRID', (0, 0), (-1, -1), 0.35, colors.HexColor('#cbd5da')),
+                ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+                ('TOPPADDING', (0, 0), (-1, -1), 5),
+                ('BOTTOMPADDING', (0, 0), (-1, -1), 5)]
+    for row, result in enumerate(simulation['results'], 1):
+        commands.append(('BACKGROUND', (0, row), (-1, row), colors.HexColor(
+            '#e4f2e9' if result['outcome'] == 'matches_expectation' else '#fbe5e5')))
+    table.setStyle(TableStyle(commands))
+    story.append(table)
+    for result in simulation['results']:
+        story.append(Paragraph(result['id'], styles['Heading2']))
+        story.extend(paragraph(step) for step in result['trace'])
+
+    def footer(canvas, doc):
+        _footer(canvas, doc)
+        canvas.saveState()
+        canvas.setFont('Helvetica-Bold', 8)
+        canvas.drawString(18 * mm, 12 * mm, 'SYNTHETIC ONLY - NO DEVICE TESTED')
+        canvas.restoreState()
+
+    document.build(story, onFirstPage=footer, onLaterPages=footer)
