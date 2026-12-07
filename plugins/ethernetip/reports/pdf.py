@@ -204,7 +204,8 @@ def save_pdf(path: str, report: dict, *, include_packet_evidence: bool = True) -
         selected_cases = (run.get('selected_cases') or
                           ([run['selected_case']] if run.get('selected_case') else []))
     if not selected_cases:
-        selection = 'All tests in this suite' if run else 'No live test suite'
+        selection = ('Default baseline' if run and run.get('suite') == 'bounded-identity-baseline-v1' else
+                     'All tests in this suite' if run else 'No live test suite')
     elif len(selected_cases) <= 4:
         selection = ', '.join(selected_cases)
     else:
@@ -283,6 +284,8 @@ def save_pdf(path: str, report: dict, *, include_packet_evidence: bool = True) -
                 extra.append(f"Value: {item['value']}")
             if 'general_status' in item:
                 extra.append(f"CIP status: {item['general_status']}")
+            if 'encapsulation_status' in item:
+                extra.append(f"Encapsulation status: {item['encapsulation_status']}")
             if extra:
                 details = f"{details} {'; '.join(extra)}"
             test_rows.append([paragraph(f"{item['id']} - {item['title']}", 'Small'),
@@ -321,6 +324,36 @@ def save_pdf(path: str, report: dict, *, include_packet_evidence: bool = True) -
                                                 document.width * 0.54], policy_statuses))
     if policy['profile']:
         text(policy['limitations'], 'Small')
+
+    cip_security = report.get('cip_security')
+    if cip_security:
+        heading('CIP Security configuration evidence')
+        if not cip_security['evidence']:
+            text(cip_security['summary'], 'Small')
+        else:
+            evidence = cip_security['evidence']
+            text(f"Evidence: {evidence['name']} | Reference: {evidence['evidence_reference']}", 'Small')
+            text(f"Source: {evidence['source']} | Target: {evidence['target']}", 'Small')
+            text(cip_security['summary'], 'Small')
+            if cip_security['checks']:
+                certificate_rows = [[paragraph('Certificate', 'TableHeader'),
+                                     paragraph('Validity', 'TableHeader'),
+                                     paragraph('Lifecycle evidence', 'TableHeader')]]
+                certificate_statuses = {}
+                for check in cip_security['checks']:
+                    certificate_rows.append([
+                        paragraph(f"{check['subject']}\\nIssuer: {check['issuer']}\\nSHA-256: {check['sha256_fingerprint']}",
+                                  'Small'),
+                        paragraph(check['status'].replace('_', ' ').title(), 'SmallBold'),
+                        paragraph(f"{check['detail']}\\nValid: {check['not_before_utc']} to {check['not_after_utc']}",
+                                  'Small'),
+                    ])
+                    certificate_statuses[len(certificate_rows) - 1] = check['status']
+                story.append(compact_table(certificate_rows, [document.width * 0.43,
+                                                              document.width * 0.18,
+                                                              document.width * 0.39],
+                                           certificate_statuses))
+        text(cip_security['limitations'], 'Small')
 
     heading('Observations and developer review candidates')
     if not report['observations'] and not report['developer_review_candidates']:
@@ -361,7 +394,9 @@ def save_pdf(path: str, report: dict, *, include_packet_evidence: bool = True) -
         for index, exchange in enumerate(run['exchanges']):
             related = [item['id'] for item in run['test_results'] if index in item.get('exchange_indices', [])]
             tests = ', '.join(related) if related else 'Session/support'
-            text(f"Exchange {index} - {tests} - {exchange.get('command', 'Unknown command')} - "
+            endpoint = exchange.get('destination') or '44818'
+            text(f"Exchange {index} - {tests} - {exchange.get('transport', 'TCP')} {endpoint} - "
+                 f"{exchange.get('command', 'Unknown command')} - "
                  f"{exchange.get('elapsed_ms', 'n/a')} ms", 'SmallBold')
             text(f"UTC: {exchange.get('timestamp_utc', 'Not available')} | "
                  f"Error: {exchange.get('error') or 'None'}", 'Small')

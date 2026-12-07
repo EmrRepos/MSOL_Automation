@@ -10,8 +10,8 @@ from datetime import datetime, timezone
 from core.cip import CIPClient, decode_identity_attribute
 from core.connection import EIPConnection, EncapsulationStatus, ProtocolError
 from core.session import SessionManager
-from modules.discovery import parse_identity_payload, validate_target
-from modules.fuzz_tests import FUZZ_CASES, FuzzTestRunner
+from modules.discovery import Discovery, UDPDiscoveryError, parse_identity_payload, validate_target
+from modules.fuzz_tests import ALL_FUZZ_CASES, FuzzTestRunner
 from modules.test_plan import baseline_coverage
 from modules.write_tests import WRITE_CASES
 
@@ -25,16 +25,18 @@ LIVE_CASES = (
     ('ENIP-04', 'RegisterSession version, options and handle'),
     *((f'CIP-{attribute:02}', f'Identity instance 1 / {name}') for attribute, name in ATTRIBUTE_NAMES.items()),
     ('ENIP-05', 'UnregisterSession send and local socket cleanup'),
+    ('ENIP-06', 'Single-target UDP ListIdentity response'),
 )
+DEFAULT_LIVE_CASES = tuple(identifier for identifier, _ in LIVE_CASES if identifier != 'ENIP-06')
 COVERAGE_GAPS = (
-    ('UDP discovery and implicit I/O', 'not_implemented', 'Requires approved UDP/peer-specific tests.'),
+    ('Implicit I/O', 'not_implemented', 'Requires approved UDP/peer-specific tests.'),
     ('Connected messaging and ForwardOpen', 'not_implemented', 'Requires device ownership and connection policy.'),
     ('Routed CIP and backplane paths', 'not_implemented', 'Requires explicit approved routes and device profile.'),
     ('Vendor objects, tags and assemblies', 'requires_device_profile', 'Requires EDS/vendor service documentation.'),
     ('Authorization and negative-access assertions', 'requires_device_profile', 'Requires expected ACLs and approved client identities.'),
-    ('CIP Security TLS/DTLS and certificates', 'manual_review', 'No secure transport handshake is implemented.'),
+    ('CIP Security TLS/DTLS and certificates', 'manual_review', 'Structured offline evidence is supported; no secure transport handshake or revocation check is implemented.'),
     ('Process writes, reset, controller mode and firmware services', 'excluded', 'Can change physical process state.'),
-    ('Additional fuzzing and resource exhaustion', 'not_implemented', 'Only the separately enabled bounded CIP fuzz cases are implemented; flooding is excluded.'),
+    ('Additional fuzzing and resource exhaustion', 'not_implemented', 'Only separately enabled fixed CIP and encapsulation/session cases are implemented; flooding is excluded.'),
     ('CIP Safety, Motion, Sync and other profiles', 'not_implemented', 'Requires applicable device/profile specifications.'),
     ('CVE applicability and firmware matching', 'manual_review', 'Identity revision is not sufficient evidence.'),
 )
@@ -50,7 +52,7 @@ def coverage_matrix() -> list[dict]:
               for identifier, title in LIVE_CASES]
               + [{'id': identifier, 'area': title, 'coverage': 'implemented_live_fuzz',
                   'limits': 'Separate opt-in fuzz suite; a response is not a security verdict.'}
-                 for identifier, title, _ in FUZZ_CASES]
+                 for identifier, title, _ in ALL_FUZZ_CASES]
               + [{'id': identifier, 'area': title, 'coverage': 'implemented_live_write_denial',
                   'limits': 'Separate isolated-bench opt-in only. Sends the validated original Identity value; '
                             'no process/configuration writes or arbitrary addresses.'}
@@ -109,11 +111,13 @@ class LiveTestRunner:
             valid = {identifier for identifier, _ in LIVE_CASES}
             if not selected or len(set(selected)) != len(selected) or not set(selected).issubset(valid):
                 raise ValueError('Select one or more distinct executable live tests.')
-        selected_set = set(selected) if selected is not None else None
-        needs_session = selected_set is None or any(
-            identifier.startswith('CIP-') or identifier in ('ENIP-04', 'ENIP-05') for identifier in selected_set)
-        planned_cases = (selected_set | {'ENIP-04', 'ENIP-05'} if needs_session else selected_set) if selected_set else None
         cancel = cancel if cancel is not None else threading.Event()
+        selected_set = set(selected) if selected is not None else set(DEFAULT_LIVE_CASES)
+        if selected_set == {'ENIP-06'}:
+            return self._run_udp_only(target, operator, cancel, progress)
+        needs_session = any(
+            identifier.startswith('CIP-') or identifier in ('ENIP-04', 'ENIP-05') for identifier in selected_set)
+        planned_cases = selected_set | {'ENIP-04', 'ENIP-05'} if needs_session else selected_set
         started = time.monotonic()
         deadline = started + 30.0
         connection = EIPConnection(target, self.timeout)
@@ -128,9 +132,10 @@ class LiveTestRunner:
                'authorization_attested': True, 'started_at_utc': datetime.now(timezone.utc).isoformat(),
                'selected_case': selected[0] if selected and len(selected) == 1 else None,
                'selected_cases': list(selected) if selected is not None else None,
-               'supporting_cases': sorted(planned_cases - selected_set) if planned_cases and selected_set else [],
+               'supporting_cases': sorted(planned_cases - selected_set),
                'outcome': 'completed', 'stop_reason': None,
-               'limits': {'max_requests': 12, 'max_sessions': 1, 'max_payload_bytes': 16384,
+               'limits': {'max_requests': 13 if 'ENIP-06' in selected_set else 12,
+                          'max_sessions': 1, 'max_payload_bytes': 16384,
                           'request_timeout_seconds': self.timeout,
                           'minimum_request_interval_seconds': 0.25, 'work_budget_seconds': 30,
                           'cleanup_send_budget_seconds': self.timeout, 'automatic_retries': 0}}
@@ -185,12 +190,12 @@ class LiveTestRunner:
                     def identity_read():
                         _, payload = connection.exchange(0x0063)
                         return parse_identity_payload(payload)
-                    if selected_set is None or 'ENIP-01' in selected_set:
+                    if 'ENIP-01' in selected_set:
                         identities = execute('ENIP-01', identity_read) or []
                         if results['ENIP-01']['status'] == 'observed' and not identities:
                             results['ENIP-01'].update(status='inconclusive', detail='No identity items returned.')
                     for identifier, command, services in (('ENIP-02', 0x0004, True), ('ENIP-03', 0x0064, False)):
-                        if selected_set is not None and identifier not in selected_set:
+                        if identifier not in selected_set:
                             continue
                         def discovery_read(command=command, services=services):
                             _, payload = connection.exchange(command)
@@ -203,7 +208,7 @@ class LiveTestRunner:
                         client = CIPClient(session)
                         for attribute, name in ATTRIBUTE_NAMES.items():
                             identifier = f'CIP-{attribute:02}'
-                            if selected_set is not None and identifier not in selected_set:
+                            if identifier not in selected_set:
                                 continue
                             decoded = {}
                             def cip_read(attribute=attribute):
@@ -252,6 +257,30 @@ class LiveTestRunner:
                 run['stop_reason'] += f"; {results['ENIP-05']['detail']}"
         if progress and results['ENIP-05']['status'] != 'not_run':
             progress('ENIP-05: request finished; see final result for classification.')
+        udp_exchange = None
+        if 'ENIP-06' in selected_set and run['outcome'] == 'completed' and not cancel.is_set():
+            result = results['ENIP-06']
+            if progress:
+                progress('ENIP-06: starting one unicast UDP ListIdentity request.')
+            try:
+                udp_identities, udp_exchange = Discovery().discover_udp(target, self.timeout)
+                result.update(status='observed', detail='Valid UDP identity response observed; no security verdict.')
+                identities.extend(identity for identity in udp_identities if identity not in identities)
+            except UDPDiscoveryError as exc:
+                udp_exchange = exc.exchange
+                result.update(status='inconclusive' if exc.transport_error else 'protocol_anomaly',
+                              detail=str(exc))
+                run['outcome'] = 'incomplete'
+                run['stop_reason'] = str(exc)
+            finally:
+                if udp_exchange is not None:
+                    result['exchange_indices'] = [len(connection.exchanges)]
+            if progress:
+                progress(f"ENIP-06: {result['status']} - {result['detail']}")
+        elif 'ENIP-06' in selected_set:
+            results['ENIP-06']['detail'] = run['stop_reason'] or 'Cancelled before the UDP request was sent.'
+            if cancel.is_set():
+                run['outcome'] = 'cancelled'
         if selected_set and run['outcome'] == 'completed' and any(
             results[identifier]['status'] == 'not_run' for identifier in selected_set
         ):
@@ -271,13 +300,69 @@ class LiveTestRunner:
                 if identity_values[name] != value:
                     consistency.append({'field': name, 'list_identity_value': identity_values[name], 'cip_value': value,
                                         'classification': 'Needs developer review; a gateway or changing state may explain differences.'})
-        evidence = connection.exchanges
+        evidence = connection.exchanges + ([udp_exchange] if udp_exchange is not None else [])
         run.update(completed_at_utc=datetime.now(timezone.utc).isoformat(),
                    elapsed_ms=round((time.monotonic() - started) * 1000, 3),
                    identities=[asdict(identity) for identity in identities], attribute_values=attribute_values,
                    test_results=list(results.values()), consistency_observations=consistency,
                    exchanges=evidence, coverage=coverage_matrix(),
                    evidence_sha256=hashlib.sha256(json.dumps(evidence, sort_keys=True).encode('utf-8')).hexdigest())
+        return run
+
+    def _run_udp_only(self, target: str, operator: str, cancel: threading.Event,
+                      progress: Callable[[str], None] | None) -> dict:
+        started = time.monotonic()
+        result = {identifier: {'id': identifier, 'title': title, 'status': 'not_run',
+                               'detail': 'Not selected for this run.', 'exchange_indices': []}
+                  for identifier, title in LIVE_CASES}
+        udp_result = result['ENIP-06']
+        udp_result['detail'] = 'Cancelled before the UDP request was sent.' if cancel.is_set() else 'Not reached.'
+        identities = []
+        exchanges = []
+        outcome = 'completed'
+        stop_reason = None
+        if cancel.is_set():
+            outcome = 'cancelled'
+            stop_reason = udp_result['detail']
+        else:
+            if progress:
+                progress('ENIP-06: starting one unicast UDP ListIdentity request.')
+            try:
+                identities, exchange = Discovery().discover_udp(target, self.timeout)
+                exchanges.append(exchange)
+                udp_result.update(status='observed', detail='Valid UDP identity response observed; no security verdict.',
+                                  exchange_indices=[0])
+            except UDPDiscoveryError as exc:
+                exchanges.append(exc.exchange)
+                udp_result.update(status='inconclusive' if exc.transport_error else 'protocol_anomaly',
+                                  detail=str(exc), exchange_indices=[0])
+                outcome = 'incomplete'
+                stop_reason = str(exc)
+            if progress:
+                progress(f"ENIP-06: {udp_result['status']} - {udp_result['detail']}")
+        if len(identities) == 1:
+            identity_detail = 'One identity item returned; this does not establish a security verdict.'
+        elif identities:
+            identity_detail = f'{len(identities)} identity items returned; this does not establish a security verdict.'
+        else:
+            identity_detail = None
+        run = {
+            'suite': 'bounded-identity-baseline-v1', 'target': target, 'operator': operator.strip(),
+            'authorization_attested': True, 'started_at_utc': datetime.now(timezone.utc).isoformat(),
+            'selected_case': 'ENIP-06', 'selected_cases': ['ENIP-06'], 'supporting_cases': [],
+            'outcome': outcome, 'stop_reason': stop_reason,
+            'limits': {'max_requests': 1, 'max_sessions': 0, 'max_payload_bytes': 16384,
+                       'request_timeout_seconds': self.timeout, 'minimum_request_interval_seconds': 0,
+                       'work_budget_seconds': self.timeout, 'automatic_retries': 0},
+            'completed_at_utc': datetime.now(timezone.utc).isoformat(),
+            'elapsed_ms': round((time.monotonic() - started) * 1000, 3),
+            'identities': [asdict(identity) for identity in identities], 'attribute_values': {},
+            'test_results': list(result.values()), 'consistency_observations': [],
+            'exchanges': exchanges, 'coverage': coverage_matrix(),
+            'evidence_sha256': hashlib.sha256(json.dumps(exchanges, sort_keys=True).encode('utf-8')).hexdigest(),
+        }
+        if identity_detail and udp_result['status'] == 'observed':
+            udp_result['detail'] = identity_detail
         return run
 
 
@@ -294,7 +379,7 @@ class SelectedTestRunner:
         if not authorized or not operator.strip():
             raise ValueError('Selected tests require authorization and an operator/scope reference.')
         live_ids = {identifier for identifier, _ in LIVE_CASES}
-        fuzz_ids = {identifier for identifier, _, _ in FUZZ_CASES}
+        fuzz_ids = {identifier for identifier, _, _ in ALL_FUZZ_CASES}
         if not case_ids or len(set(case_ids)) != len(case_ids) or not set(case_ids).issubset(live_ids | fuzz_ids):
             raise ValueError('Select one or more distinct executable tests.')
         live = tuple(identifier for identifier in case_ids if identifier in live_ids)
@@ -340,7 +425,7 @@ class SelectedTestRunner:
                              'detail': ('Fuzz phase not started: ' + (stop_reason or 'baseline incomplete')
                                         if identifier in fuzz else 'Not selected for this run.'),
                              'exchange_indices': []}
-                            for identifier, title, _ in FUZZ_CASES]
+                            for identifier, title, _ in ALL_FUZZ_CASES]
             exchanges = baseline['exchanges']
         return {
             'suite': 'bounded-selected-mixed-v1', 'target': target, 'operator': operator.strip(),

@@ -6,6 +6,7 @@ from pathlib import Path
 from reportlab.platypus.doctemplate import LayoutError
 
 from modules.discovery import Identity, validate_target
+from modules.cip_security import CIPSecurityEvidence, evaluate_cip_security
 from modules.live_tests import coverage_matrix
 from modules.policy import SecurityProfile, evaluate_policy
 from modules.security import REFERENCES, SecurityAssessment
@@ -17,7 +18,8 @@ class ReportGenerator:
               outcome: str, identities: list[Identity], assessment: SecurityAssessment,
               observed_at: str | None = None, live_run: dict | None = None,
               completed_at: str | None = None, request_description: str | None = None,
-              profile: SecurityProfile | None = None) -> dict:
+              profile: SecurityProfile | None = None,
+              cip_security: CIPSecurityEvidence | None = None) -> dict:
         if mode not in ('live', 'sample', 'manual'):
             raise ValueError('Unknown evidence mode.')
         target = validate_target(target)
@@ -40,6 +42,28 @@ class ReportGenerator:
             raise ValueError('Fuzz-suite evidence requires separate fuzz authorization.')
         selected_cases = (live_run.get('selected_cases') or
                           ([live_run['selected_case']] if live_run.get('selected_case') else [])) if live_run else []
+        transports = {exchange.get('transport', 'TCP') for exchange in live_run.get('exchanges', [])} if live_run else set()
+        if live_run:
+            if selected_cases:
+                transports.update('UDP' if identifier == 'ENIP-06' else 'TCP' for identifier in selected_cases)
+            else:
+                transports.add('TCP')
+        else:
+            transports.add('TCP')
+        transport = ', '.join(f'{name} 44818' for name in ('TCP', 'UDP') if name in transports)
+        if selected_cases == ['ENIP-06']:
+            request = 'Single-target UDP ListIdentity (0x0063)'
+        elif mixed:
+            request = ('Bounded mixed baseline and fuzz selection with UDP ListIdentity'
+                       if 'ENIP-06' in selected_cases else 'Bounded mixed baseline and fuzz selection')
+        elif 'ENIP-06' in selected_cases:
+            request = 'Bounded Identity/CIP selection with single-target UDP ListIdentity'
+        else:
+            request = ('Bounded same-value Identity write-denial checks' if writes else
+                       'Bounded mixed baseline and fuzz selection' if mixed else
+                       'Bounded CIP fuzz suite' if fuzz else
+                       'Bounded Identity/CIP baseline' if live_run else
+                       (request_description or 'ListIdentity (0x0063)') if mode == 'live' else 'No live request')
         candidates = []
         if live_run:
             for result in live_run['test_results']:
@@ -63,12 +87,8 @@ class ReportGenerator:
             'scope': {
                 'target': target, 'operator_and_scope': operator.strip(),
                 'authorization_attested': authorized, 'mode': mode,
-                'transport': 'TCP 44818',
-                'request': ('Bounded same-value Identity write-denial checks' if writes else
-                            'Bounded mixed baseline and fuzz selection' if mixed else
-                            'Bounded CIP fuzz suite' if fuzz else
-                            'Bounded Identity/CIP baseline' if live_run else
-                            (request_description or 'ListIdentity (0x0063)') if mode == 'live' else 'No live request'),
+                'transport': transport,
+                'request': request,
                 'observed_at_utc': observed_at,
                 'completed_at_utc': live_run.get('completed_at_utc') if live_run else completed_at,
                 'outcome': outcome,
@@ -80,6 +100,7 @@ class ReportGenerator:
             'coverage_matrix': coverage_matrix(),
             'developer_review_candidates': candidates,
             'security_policy': evaluate_policy(target, mode, live_run, profile),
+            'cip_security': evaluate_cip_security(target, cip_security),
             'reproduction': {
                 'prerequisites': 'Same approved target, network vantage point, device build/configuration and maintenance conditions.',
                 'cli_arguments': (['python', 'main.py', 'write-test' if writes else 'selected' if mixed else 'fuzz' if fuzz else 'test', target, '--authorized',
@@ -99,7 +120,9 @@ class ReportGenerator:
                 'Authorization is an operator attestation, not independently verified.',
                 'Read-only and malformed traffic can affect fragile ICS devices; use an approved window.',
                 'The baseline suite reads Identity attributes 1-7. The separately enabled fuzz suite sends '
-                'four boundary or malformed CIP requests. Neither sends write services, resets, I/O traffic or flooding.',
+                'four boundary or malformed CIP requests by default; explicitly selected encapsulation and session-negative '
+                'cases add invalid command, options, length and unregistered-handle checks. '
+                'Neither sends write services, resets, I/O traffic or flooding.',
                 'The separate live write-denial suite repeats the original values of Identity attributes 1-3 only. '
                 'It does not prove arbitrary modification, authentication bypass or device-wide write protection. '
                 'Even same-value writes can have side effects. No automatic corrective writes or retries are attempted.',

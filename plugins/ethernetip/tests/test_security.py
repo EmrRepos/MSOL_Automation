@@ -3,11 +3,11 @@ import tempfile
 import unittest
 from pathlib import Path
 import re
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from reportlab.platypus import Preformatted, Table
 
-from modules.discovery import parse_identity_payload
+from modules.discovery import Identity, parse_identity_payload
 from modules.policy import SecurityProfile
 from modules.security import REVIEW_STATUSES, SURFACES, SecurityAssessment
 from reports.report import ReportGenerator
@@ -152,6 +152,71 @@ class SecurityTests(unittest.TestCase):
         self.assertIn('Approved test requirement', content)
         self.assertIn('Isolated VLAN', content)
         self.assertIn('not a confirmed device vulnerability', content)
+
+    def test_udp_report_identifies_transport_and_packet_endpoint(self):
+        from modules.discovery import HEADER, LIST_IDENTITY
+        from modules.live_tests import LiveTestRunner
+
+        payload = identity_payload()
+        response = HEADER.pack(LIST_IDENTITY, len(payload), 0, 0, bytes(8), 0) + payload
+        datagram = MagicMock()
+        datagram.recvfrom.return_value = (response, ('192.0.2.10', 44818))
+        with patch('modules.discovery.socket.socket', return_value=datagram):
+            run = LiveTestRunner().run('192.0.2.10', 'Lab / ticket', True, case_id='ENIP-06')
+        report = ReportGenerator().build(
+            '192.0.2.10', 'Lab / ticket', True, 'live', run['outcome'],
+            [Identity(**item) for item in run['identities']], SecurityAssessment(),
+            run['started_at_utc'], live_run=run,
+        )
+        self.assertEqual(report['scope']['transport'], 'UDP 44818')
+        self.assertEqual(report['scope']['request'], 'Single-target UDP ListIdentity (0x0063)')
+        with patch('reports.pdf.SimpleDocTemplate') as document:
+            ReportGenerator().save('report.pdf', report, include_packet_evidence=True)
+        content = story_text(document.return_value.build.call_args.args[0])
+        self.assertIn('UDP 192.0.2.10:44818', content)
+        self.assertIn('ENIP-06', content)
+        self.assertIn('offset / hex / ASCII', content)
+
+    def test_cip_security_evidence_is_in_report_and_pdf(self):
+        from modules.cip_security import CIPSecurityEvidence
+
+        evidence = CIPSecurityEvidence(
+            name='Lab CIP Security', target='192.0.2.10',
+            evidence_reference='OT-123', source='Approved configuration export',
+            mode='enabled', secure_transports=('TLS', 'DTLS'),
+            legacy_plaintext='denied', peer_identity_mapping='verified',
+            certificate_trust='managed', certificate_lifecycle='managed',
+            certificates=(),
+        )
+        report = ReportGenerator().build(
+            '192.0.2.10', 'Lab', True, 'manual', 'Manual review',
+            [], SecurityAssessment(), cip_security=evidence,
+        )
+        self.assertIn('CIP Security evidence', report['cip_security']['summary'])
+        self.assertEqual(report['cip_security']['evidence']['evidence_reference'], 'OT-123')
+        with patch('reports.pdf.SimpleDocTemplate') as document:
+            ReportGenerator().save('report.pdf', report)
+        content = story_text(document.return_value.build.call_args.args[0])
+        self.assertIn('CIP Security configuration evidence', content)
+        self.assertIn('OT-123', content)
+        self.assertIn('legacy plaintext', content)
+
+    def test_pdf_shows_encapsulation_status_for_negative_case(self):
+        from modules.fuzz_tests import FuzzTestRunner
+        from test_protocol import SimulatedSocket
+
+        with patch('core.connection.socket.create_connection', return_value=SimulatedSocket()), patch(
+            'threading.Event.wait', return_value=False
+        ):
+            run = FuzzTestRunner().run('192.0.2.10', 'Lab', True, fuzz_authorized=True, case_id='FUZ-05')
+        generator = ReportGenerator()
+        report = generator.build('192.0.2.10', 'Lab', True, 'live', run['outcome'], [],
+                                 SecurityAssessment(), run['started_at_utc'], live_run=run)
+        with patch('reports.pdf.SimpleDocTemplate') as document:
+            generator.save('report.pdf', report, include_packet_evidence=False)
+        content = story_text(document.return_value.build.call_args.args[0])
+        self.assertIn('FUZ-05', content)
+        self.assertIn('Encapsulation status: 0x00000000', content)
 
     def test_report_rejects_unsupported_extension(self):
         with self.assertRaisesRegex(ValueError, 'pdf or .json extension'):

@@ -4,14 +4,32 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from main import main
-from modules.discovery import parse_identity_payload
+from modules.discovery import HEADER, parse_identity_payload
 from test_discovery import identity_payload
 
 
 class CLITests(unittest.TestCase):
+    def test_selected_negative_case_requires_fuzz_authorization_and_reports_evidence(self):
+        from test_protocol import SimulatedSocket
+
+        args = ['fuzz', '192.0.2.10', '--authorized', '--operator', 'Lab', '--case', 'FUZ-08']
+        with redirect_stderr(io.StringIO()), patch('core.connection.socket.create_connection') as connect:
+            with self.assertRaises(SystemExit):
+                main(args)
+            connect.assert_not_called()
+        device = SimulatedSocket()
+        output = io.StringIO()
+        with redirect_stdout(output), patch('core.connection.socket.create_connection', return_value=device), \
+                patch('threading.Event.wait', return_value=False):
+            self.assertEqual(main([*args, '--fuzz-authorized']), 0)
+        run = json.loads(output.getvalue())['live_test_run']
+        self.assertEqual(run['selected_case'], 'FUZ-08')
+        self.assertEqual(device.commands, [0x65, 0x66, 0x6F])
+        self.assertTrue(run['exchanges'][-1]['request_hex'])
+
     def test_live_write_cli_requires_separate_approval_and_isolation(self):
         from test_write_tests import WriteSocket
 
@@ -99,6 +117,33 @@ class CLITests(unittest.TestCase):
             self.assertEqual(main([]), 0)
             launch.assert_called_once()
 
+    def test_cip_security_evidence_cli_is_offline_and_scoped(self):
+        data = {
+            'name': 'Lab CIP Security', 'target': '192.0.2.10',
+            'evidence_reference': 'OT-123', 'source': 'Approved config export',
+            'mode': 'enabled', 'secure_transports': ['TLS'],
+            'legacy_plaintext': 'denied', 'peer_identity_mapping': 'verified',
+            'certificate_trust': 'managed', 'certificate_lifecycle': 'managed',
+            'certificates': [],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'cip.json'
+            path.write_text(json.dumps(data), encoding='utf-8')
+            output = io.StringIO()
+            with redirect_stdout(output), patch('main.Discovery.discover', return_value=[]):
+                code = main(['discover', '192.0.2.10', '--authorized', '--operator', 'Lab',
+                             '--cip-security-evidence', str(path)])
+            self.assertEqual(code, 0)
+            report = json.loads(output.getvalue())
+            self.assertEqual(report['cip_security']['evidence']['evidence_reference'], 'OT-123')
+            data['target'] = '192.0.2.11'
+            path.write_text(json.dumps(data), encoding='utf-8')
+            with redirect_stderr(io.StringIO()), patch('main.Discovery.discover') as discover:
+                with self.assertRaises(SystemExit):
+                    main(['discover', '192.0.2.10', '--authorized', '--operator', 'Lab',
+                          '--cip-security-evidence', str(path)])
+                discover.assert_not_called()
+
     def test_discovery_report(self):
         output = io.StringIO()
         with redirect_stdout(output), patch('main.Discovery.discover', return_value=parse_identity_payload(identity_payload())):
@@ -183,6 +228,27 @@ class CLITests(unittest.TestCase):
         report = json.loads(output.getvalue())
         self.assertEqual(report['live_test_run']['selected_case'], 'CIP-03')
         self.assertEqual(report['reproduction']['cli_arguments'][-2:], ['--case', 'CIP-03'])
+
+    def test_udp_discovery_cli_requires_authorization_and_reports_transport(self):
+        payload = identity_payload()
+        response = HEADER.pack(0x0063, len(payload), 0, 0, bytes(8), 0) + payload
+        datagram = MagicMock()
+        datagram.recvfrom.return_value = (response, ('192.0.2.10', 44818))
+        arguments = ['test', '192.0.2.10', '--operator', 'Lab', '--case', 'ENIP-06']
+        with redirect_stderr(io.StringIO()), patch('modules.discovery.socket.socket') as create_socket:
+            with self.assertRaises(SystemExit):
+                main(arguments)
+            create_socket.assert_not_called()
+        output = io.StringIO()
+        with redirect_stdout(output), patch('modules.discovery.socket.socket', return_value=datagram), \
+                patch('core.connection.socket.create_connection') as connect:
+            self.assertEqual(main([*arguments, '--authorized']), 0)
+        connect.assert_not_called()
+        create_socket.assert_not_called()
+        report = json.loads(output.getvalue())
+        self.assertEqual(report['scope']['transport'], 'UDP 44818')
+        self.assertEqual(report['scope']['request'], 'Single-target UDP ListIdentity (0x0063)')
+        self.assertEqual(report['live_test_run']['exchanges'][0]['transport'], 'UDP')
 
     def test_multiple_mixed_cases_report_reproduction(self):
         from test_live_tests import DeviceSocket

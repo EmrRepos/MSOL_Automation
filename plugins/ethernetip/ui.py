@@ -18,7 +18,7 @@ if not getattr(sys, 'frozen', False):
 from framework.release_info import about_text
 from modules.discovery import Discovery, Identity, validate_target
 from modules.fuzz_tests import FUZZ_CASES, FuzzTestRunner
-from modules.live_tests import LIVE_CASES, LiveTestRunner, SelectedTestRunner, coverage_matrix
+from modules.live_tests import DEFAULT_LIVE_CASES, LiveTestRunner, SelectedTestRunner, coverage_matrix
 from modules.policy import SecurityProfile, evaluate_policy
 from modules.security import REVIEW_STATUSES, SURFACES, SecurityAssessment
 from modules.write_simulation import run_write_simulation
@@ -102,7 +102,6 @@ class AssessmentApp:
         self.include_evidence = tk.BooleanVar(value=False)
         self.security_profile: SecurityProfile | None = None
         self.write_simulation_report: Path | None = None
-        self.policy_text = tk.StringVar(value='Optional read-access rules: none. Normal tests do not require a policy.')
         self._style()
         self._build()
         self._refresh_catalog()
@@ -173,8 +172,6 @@ class AssessmentApp:
         tools.add_command(label='Live write-denial checks - isolated bench only', command=self.start_write_suite)
         tools.add_command(label='Attack-surface reviews', command=self.show_surface)
         tools.add_separator()
-        tools.add_command(label='Load optional read-access rules...', command=self.load_security_profile)
-        tools.add_command(label='Clear read-access policy', command=self.clear_security_profile)
         tools.add_command(label='Save current report again', command=self.save_current_report)
         self.tools_button.configure(menu=tools)
         self.open_report_button = ttk.Button(toolbar, text='Open current report', style='Toolbar.TButton',
@@ -185,8 +182,6 @@ class AssessmentApp:
         self.evidence_check.pack(anchor='e')
 
         ttk.Label(shell, textvariable=self.scope_text, style='Scope.TLabel', wraplength=760).pack(anchor='w')
-        ttk.Label(shell, textvariable=self.policy_text, style='Subtitle.TLabel',
-                  wraplength=760).pack(anchor='w', pady=(2, 8))
         panes = ttk.Panedwindow(shell, orient='horizontal')
         panes.pack(fill='both', expand=True)
         self.live_tab = ttk.Frame(panes, padding=10)
@@ -400,42 +395,6 @@ class AssessmentApp:
         self.surface_window.deiconify()
         self.surface_window.lift()
 
-    def load_security_profile(self) -> None:
-        if self.busy:
-            return
-        path = filedialog.askopenfilename(parent=self.root, title='Approved read-access policy',
-                                          filetypes=[('JSON policy', '*.json')])
-        if not path:
-            return
-        try:
-            profile = SecurityProfile.load(path)
-            profile.validate_target(self.target.get())
-            target, operator = self._read_scope()
-        except (OSError, ValueError) as exc:
-            messagebox.showerror('Policy not loaded', str(exc), parent=self.root)
-            return
-        if self.observed_at or self.identities or self.assessment.reviews:
-            if not self._confirm_replace():
-                return
-            self._reset(target, operator, 'manual', 'No active probe performed.')
-        self.security_profile = profile
-        self.policy_text.set(f'Policy: {profile.name} | Source network: {profile.network_vantage}')
-
-    def clear_security_profile(self) -> None:
-        if self.busy:
-            return
-        if self.observed_at or self.identities or self.assessment.reviews:
-            try:
-                target, operator = self._read_scope()
-            except ValueError as exc:
-                messagebox.showerror('Policy not cleared', str(exc), parent=self.root)
-                return
-            if not self._confirm_replace():
-                return
-            self._reset(target, operator, 'manual', 'No active probe performed.')
-        self.security_profile = None
-        self.policy_text.set('Optional read-access rules: none. Normal tests do not require a policy.')
-
     def show_coverage(self) -> None:
         self.coverage_window.deiconify()
         self.coverage_window.lift()
@@ -475,7 +434,7 @@ class AssessmentApp:
 
     def select_all_runnable(self) -> None:
         if not self.busy:
-            self.live_tree.selection_set([identifier for identifier, _ in LIVE_CASES])
+            self.live_tree.selection_set(DEFAULT_LIVE_CASES)
             self._select_live_test()
 
     def clear_selection(self) -> None:
@@ -617,7 +576,6 @@ class AssessmentApp:
         policy_cleared = bool(self.security_profile and self.security_profile.target != target)
         if policy_cleared:
             self.security_profile = None
-            self.policy_text.set('Previous target policy cleared. Security policy: not configured.')
         self.assessment = SecurityAssessment()
         self.identities = []
         self.live_run = None
@@ -635,8 +593,6 @@ class AssessmentApp:
         self.scope_target, self.scope_operator = target, operator
         self.scope_authorized = authorized
         self.mode, self.outcome = mode, outcome
-        if not self.security_profile and mode != 'sample' and not policy_cleared:
-            self.policy_text.set('Optional read-access rules: none. Normal tests do not require a policy.')
         self.observed_at = None
         self.completed_at = None
         self.request_description = None
@@ -664,7 +620,6 @@ class AssessmentApp:
         if self.busy or not self._confirm_replace():
             return
         self.security_profile = None
-        self.policy_text.set('Sample data - no security policy evaluated')
         self.target.set('192.0.2.10')
         self.operator.set('SAMPLE / synthetic training dataset')
         self.authorized.set(False)
@@ -814,19 +769,30 @@ class AssessmentApp:
         except ValueError as exc:
             messagebox.showerror('Live tests blocked', str(exc), parent=self.root)
             return
+        selected_ids = case_ids or DEFAULT_LIVE_CASES
+        transports = (['TCP'] if any(identifier != 'ENIP-06' for identifier in selected_ids) else [])
+        if 'ENIP-06' in selected_ids:
+            transports.append('UDP')
+        transport_label = ' and '.join(transports)
+        request_limit = 13 if len(transports) == 2 else 1 if transports == ['UDP'] else 12
+        session_label = 'one session' if 'TCP' in transports else 'no session'
         description = (f'Run selected tests {", ".join(case_ids)}' if case_ids else 'Run the bounded baseline')
-        limits = 'Up to 12 requests, one session, Identity attributes 1-7; no writes. '
+        limits = (f'Up to {request_limit} request{"s" if request_limit != 1 else ""}, '
+                  f'{session_label}; no writes. ')
         if not messagebox.askyesno('Confirm live device tests',
-                                  f'{description} against {target}:44818/TCP?\n\n'
+                                  f'{description} against {target}:44818/{transport_label}?\n\n'
                                   f'{limits}'
+                                  'UDP ListIdentity, if selected, sends one unicast request to this target only. '
                                   'Read-only traffic can still disrupt fragile devices. Confirm approved '
                                   'maintenance conditions and recovery arrangements. Current evidence is replaced.', parent=self.root):
             return
         if not self._confirm_replace():
             return
         self._reset(target, operator, 'live', f'{"Selected tests" if case_ids else "Live suite"} in progress.', authorized=True)
-        self.request_description = 'Bounded Identity/CIP baseline'
-        self._begin_progress(case_ids if case_ids else tuple(identifier for identifier, _ in LIVE_CASES))
+        self.request_description = ('Single-target UDP ListIdentity' if selected_ids == ('ENIP-06',) else
+                                    'Bounded Identity/CIP baseline with UDP ListIdentity' if 'ENIP-06' in selected_ids else
+                                    'Bounded Identity/CIP baseline')
+        self._begin_progress(selected_ids)
         self.cancel_run = threading.Event()
         self.observed_at = datetime.now(timezone.utc).isoformat()
         self._set_busy(True)
@@ -850,7 +816,8 @@ class AssessmentApp:
             f'Send {"fuzz cases " + ", ".join(case_ids) if case_ids else "malformed and boundary CIP requests"} '
             f'to {target}:44818/TCP?\n\n'
             'Fuzzing can crash a device or affect the physical process. Confirm this exact test is authorized, '
-            'the maintenance window and recovery plan are in place, and the target is safe to test. '
+            'the maintenance window and recovery plan are in place, and the target is on an isolated bench. '
+            'Encapsulation and session-negative cases require explicit selection. '
             'Up to 30 requests including session setup and cleanup, '
             'at least 1 second apart; no retries. Current evidence is replaced.',
             parent=self.root,
@@ -914,18 +881,26 @@ class AssessmentApp:
         except ValueError as exc:
             messagebox.showerror('Live tests blocked', str(exc), parent=self.root)
             return
+        transports = (['TCP'] if any(identifier != 'ENIP-06' for identifier in case_ids) else [])
+        if 'ENIP-06' in case_ids:
+            transports.append('UDP')
+        transport_label = ' and '.join(transports)
+        request_limit = 43 if 'ENIP-06' in case_ids else 42
         if not messagebox.askyesno(
             'Confirm selected tests',
-            f'Run {", ".join(case_ids)} against {target}:44818/TCP?\n\n'
+            f'Run {", ".join(case_ids)} against {target}:44818/{transport_label}?\n\n'
             'The read-only phase runs first, followed by fuzzing only if it completes. '
-            'Up to 42 requests and two sessions; no retries. Current evidence is replaced.',
+            f'Up to {request_limit} requests and two sessions; no retries. '
+            'UDP discovery, if selected, sends one unicast request to this target only. '
+            'Current evidence is replaced.',
             parent=self.root,
         ):
             return
         if not messagebox.askyesno(
             'Confirm active fuzz testing',
             'The selection includes fuzz tests. Fuzzing can crash a device or affect the physical process. '
-            'Confirm the selected fuzz tests are authorized and the maintenance window and recovery plan are in place.',
+            'Confirm the selected fuzz tests are authorized, the target is on an isolated bench, '
+            'and the maintenance window and recovery plan are in place.',
             parent=self.root,
         ):
             return
