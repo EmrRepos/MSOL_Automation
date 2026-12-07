@@ -137,9 +137,32 @@ class ReportGenerator:
         }
 
     def save(self, path: str, report: dict, *, include_packet_evidence: bool = True) -> None:
-        if Path(path).suffix.lower() != '.pdf':
-            raise ValueError('Report output must use a .pdf extension.')
+        destination = Path(path)
+        if destination.suffix.lower() not in ('.pdf', '.json'):
+            raise ValueError('Report output must use a .pdf or .json extension.')
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if destination.suffix.lower() == '.json':
+            destination.write_text(json.dumps(report, indent=2, ensure_ascii=True), encoding='utf-8')
+            return
         try:
             save_pdf(path, report, include_packet_evidence=include_packet_evidence)
         except LayoutError as exc:
             raise ValueError(f'Could not format the PDF report: {exc}') from exc
+
+    def save_write_simulation(self, path: str, simulation: dict) -> None:
+        if (simulation.get('mode') != 'offline_write_simulation'
+                or simulation.get('synthetic') is not True
+                or simulation.get('network_requests') != 0):
+            raise ValueError('Write simulation reports require synthetic offline data.')
+        destination = Path(path)
+        if destination.suffix.lower() == '.json':
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text(json.dumps(simulation, indent=2, ensure_ascii=True), encoding='utf-8')
+            return
+        if destination.suffix.lower() != '.pdf':
+            raise ValueError('Report output must use a .pdf or .json extension.')
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            save_write_simulation_pdf(path, simulation)
+        except LayoutError as exc:
+            raise ValueError(f'Could not format the simulation PDF: {exc}') from exc

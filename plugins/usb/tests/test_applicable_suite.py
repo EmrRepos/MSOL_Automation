@@ -3,8 +3,10 @@ import os
 import tempfile
 import threading
 import unittest
+from datetime import datetime
 from copy import deepcopy
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -12,6 +14,7 @@ from unittest.mock import Mock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtTest import QTest
+from PySide6.QtCore import QCoreApplication, QEvent, QSize
 from PySide6.QtGui import QTextDocument
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -594,7 +597,7 @@ class SuiteReportTests(unittest.TestCase):
         paths = self.reporter.export_suite(self.result, Mock())
         self.assertEqual(set(paths), {"pdf", "csv"})
         for kind, path in paths.items():
-            self.assertEqual(Path(path), Path("reports", "usb", f"USB_Suite_Validation_Report.{kind}").resolve())
+            self.assertEqual(Path(path), Path("reports", "usb", f"USB_Report_{datetime.now():%Y-%m-%d}.{kind}").resolve())
         self.assertEqual({path.suffix for path in Path("reports", "usb").iterdir()}, {".pdf", ".csv"})
         self.assertTrue(Path(paths["pdf"]).read_bytes().startswith(b"%PDF"))
         with Path(paths["csv"]).open(newline="", encoding="utf-8") as source:
@@ -618,8 +621,10 @@ class SuiteReportTests(unittest.TestCase):
 
     def test_individual_reports_use_usb_directory(self):
         result = {"status": "PASS", "passed": 1, "total": 1}
-        csv_path = Path(self.reporter.export_csv(DEVICE, "Validation", result))
-        pdf_path = Path(self.reporter.export_pdf(DEVICE, "Validation", result))
+        base = self.reporter.reserve_pair()
+        csv_path = Path(self.reporter.export_csv(DEVICE, "Validation", result, base))
+        pdf_path = Path(self.reporter.export_pdf(DEVICE, "Validation", result, base))
+        self.assertEqual(csv_path.stem, pdf_path.stem)
         for path in (csv_path, pdf_path):
             self.assertEqual(path.parent, Path("reports", "usb"))
             self.assertTrue(path.is_file())
@@ -644,7 +649,7 @@ class SuiteReportTests(unittest.TestCase):
             self.reporter.export_suite(self.result, Mock())
         text = "\n".join(call.args[0] for call in paragraph.call_args_list)
         self.assertIn(f"{SUITE_NAME} Report", text)
-        self.assertIn("Device identity", text)
+        self.assertIn("Device details", text)
         self.assertIn(DEVICE["serial"], text)
         self.assertIn("driver evidence / details:", text)
         self.assertIn("No CDC evidence", text)
@@ -669,6 +674,107 @@ class SuiteReportTests(unittest.TestCase):
         self.assertNotIn("}", text)
         self.assertNotIn("observed_device:", text)
 
+    def test_suite_pdf_summary_actions_and_colored_outcome_cells(self):
+        from PySide6.QtPdf import QPdfDocument
+        app = QApplication.instance() or QApplication([])
+        rows = []
+        for status in ("PASS", "FAIL", "BLOCKED", "SKIPPED"):
+            row = deepcopy(self.result["results"][0])
+            row["profile"] = f"Check {status}"
+            row["status"] = status
+            rows.append(row)
+        self.result["results"] = rows
+        paths = self.reporter.export_suite(self.result, Mock())
+        doc = QPdfDocument()
+        self.assertEqual(doc.load(paths["pdf"]), QPdfDocument.Error.None_)
+        page_text = doc.getAllText(0).text()
+        all_text = "\n".join(doc.getAllText(page).text() for page in range(doc.pageCount()))
+        for heading in ("Summary", "Checks at a glance", "Action required", "Device details", "Detailed evidence"):
+            self.assertIn(heading, all_text)
+        self.assertLess(all_text.index("Summary"), all_text.index("Checks at a glance"))
+        self.assertLess(all_text.index("Action required"), all_text.index("Detailed evidence"))
+        self.assertIn("Device Synthetic serial device", page_text)
+        self.assertIn("Run ID test123", page_text)
+        self.assertIn("Total checks 4", page_text)
+        self.assertIn("PASS FAIL BLOCKED SKIPPED OTHER 1 1 1 1 0", " ".join(page_text.split()))
+        self.assertIn("Review the failed check", all_text)
+        self.assertIn("Review the missing evidence", all_text)
+        self.assertIn("does not establish firmware security", all_text)
+
+        image = doc.render(0, QSize(1000, 1414))
+        page_size = doc.pagePointSize(0)
+        for status, color in (
+            ("PASS", "#17643b"), ("FAIL", "#a02121"),
+            ("BLOCKED", "#914500"), ("SKIPPED", "#3e5870"),
+        ):
+            row_start = page_text.index(f"Check {status} {status}")
+            start = row_start + len(f"Check {status} ")
+            bounds = doc.getSelectionAtIndex(0, start, len(status)).boundingRectangle()
+            x = int((bounds.right() + 3) * image.width() / page_size.width())
+            y = int(bounds.center().y() * image.height() / page_size.height())
+            self.assertEqual(image.pixelColor(x, y).name(), color, status)
+            scale_x = image.width() / page_size.width()
+            scale_y = image.height() / page_size.height()
+            text_pixels = (
+                image.pixelColor(px, py)
+                for py in range(int(bounds.top() * scale_y), int(bounds.bottom() * scale_y) + 1)
+                for px in range(int(bounds.left() * scale_x), int(bounds.right() * scale_x) + 1)
+            )
+            self.assertTrue(any(min(pixel.red(), pixel.green(), pixel.blue()) > 235
+                                for pixel in text_pixels), status)
+        doc.close()
+
+    def test_summary_table_counts_other_outcomes_and_preserves_revalidation(self):
+        from PySide6.QtPdf import QPdfDocument
+        app = QApplication.instance() or QApplication([])
+        self.result["results"] = [
+            dict(deepcopy(self.result["results"][0]), status=status)
+            for status in ("PASS", "PASS", "FAIL", "ERROR")
+        ]
+        self.result["validation"] = {"interval": "30 seconds"}
+        paths = self.reporter.export_suite(self.result, Mock())
+        doc = QPdfDocument()
+        self.assertEqual(doc.load(paths["pdf"]), QPdfDocument.Error.None_)
+        text = "\n".join(doc.getAllText(page).text() for page in range(doc.pageCount()))
+        doc.close()
+        self.assertIn("Total checks 4", " ".join(text.split()))
+        self.assertIn("PASS FAIL BLOCKED SKIPPED OTHER 2 1 0 0 1", " ".join(text.split()))
+        self.assertIn("Revalidation schedule and coverage", text)
+        self.assertIn("30 seconds", text)
+
+    def test_individual_pdf_shows_result_action_and_evidence(self):
+        from PySide6.QtPdf import QPdfDocument
+        app = QApplication.instance() or QApplication([])
+        base = self.reporter.reserve_pair()
+        path = self.reporter.export_pdf(DEVICE, "Validation", {
+            "status": "BLOCKED", "details": ["Driver unavailable"],
+        }, base)
+        doc = QPdfDocument()
+        self.assertEqual(doc.load(path), QPdfDocument.Error.None_)
+        text = "\n".join(doc.getAllText(page).text() for page in range(doc.pageCount()))
+        doc.close()
+        self.assertIn("Summary", text)
+        self.assertIn("BLOCKED", text)
+        self.assertIn("Action required", text)
+        self.assertIn("Review the missing evidence", text)
+        self.assertIn("Driver unavailable", text)
+        self.assertIn("Not reported", text)
+        self.assertIn("does not establish", text)
+
+    def test_passing_suite_has_no_invented_failure_actions(self):
+        from PySide6.QtPdf import QPdfDocument
+        app = QApplication.instance() or QApplication([])
+        self.result["results"][0]["status"] = "PASS"
+        self.result["status"] = "PASS"
+        paths = self.reporter.export_suite(self.result, Mock())
+        doc = QPdfDocument()
+        self.assertEqual(doc.load(paths["pdf"]), QPdfDocument.Error.None_)
+        text = "\n".join(doc.getAllText(page).text() for page in range(doc.pageCount()))
+        doc.close()
+        self.assertIn("No failed, blocked, error or cancelled checks were recorded", text)
+        self.assertNotIn("Review the failed check", text)
+        self.assertIn("does not establish firmware security", text)
+
     def test_csv_export_failure_is_explicit_without_json_fallback(self):
         logger = Mock()
         with patch.object(Path, "open", side_effect=PermissionError("CSV denied")):
@@ -679,14 +785,18 @@ class SuiteReportTests(unittest.TestCase):
         self.assertTrue(any("[ERROR]" in call.args[0] for call in logger.call_args_list))
         self.assertFalse(list(Path("reports", "usb").glob("*.json")))
 
-    def test_later_run_replaces_both_reports_using_the_same_simple_names(self):
+    def test_later_run_keeps_both_report_pairs_with_unique_names(self):
         from PySide6.QtPdf import QPdfDocument
         first_paths = self.reporter.export_suite(self.result, Mock())
         self.result["run_id"] = "next-run"
         self.result["results"][0]["evidence"] = "Latest validation evidence"
         paths = self.reporter.export_suite(self.result, Mock())
-        self.assertEqual(paths, first_paths)
-        self.assertEqual(len(list(Path("reports", "usb").iterdir())), 2)
+        self.assertNotEqual(paths, first_paths)
+        self.assertEqual(len(list(Path("reports", "usb").iterdir())), 4)
+        self.assertEqual(Path(paths["pdf"]).stem, Path(paths["csv"]).stem)
+        self.assertTrue(Path(paths["pdf"]).stem.endswith("_2"))
+        with Path(first_paths["csv"]).open(newline="", encoding="utf-8") as source:
+            self.assertEqual(next(csv.DictReader(source))["run_id"], "test123")
         self.assertEqual(self.result["report_errors"], [])
         with Path(paths["csv"]).open(newline="", encoding="utf-8") as source:
             row = next(csv.DictReader(source))
@@ -698,6 +808,22 @@ class SuiteReportTests(unittest.TestCase):
         doc.close()
         self.assertIn("Latest validation evidence", text)
         self.assertNotIn("Unavailable <unknown>", text)
+
+    def test_report_pair_reservation_does_not_overwrite_a_single_existing_file(self):
+        base = Path("reports", "usb", f"USB_Report_{datetime.now():%Y-%m-%d}")
+        base.with_suffix(".csv").write_text("existing", encoding="utf-8")
+        reserved = self.reporter.reserve_pair()
+        self.assertEqual(reserved.name, base.name + "_2")
+        self.assertEqual(base.with_suffix(".csv").read_text(encoding="utf-8"), "existing")
+        self.assertFalse(base.with_suffix(".pdf").exists())
+
+    def test_concurrent_reservations_allocate_distinct_report_pairs(self):
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            bases = list(executor.map(lambda _: self.reporter.reserve_pair(), range(8)))
+        self.assertEqual(len(set(bases)), 8)
+        for base in bases:
+            self.assertTrue(base.with_suffix(".pdf").is_file())
+            self.assertTrue(base.with_suffix(".csv").is_file())
 
     def test_both_export_failures_are_reported_without_json(self):
         logger = Mock()
@@ -729,6 +855,12 @@ class SuiteRunnerAndUITests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    @staticmethod
+    def cleanup_report_center(panel):
+        panel.close()
+        panel.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
     def test_stop_keeps_runner_locked_until_worker_and_reports_finish(self):
         entered = threading.Event()
@@ -773,6 +905,7 @@ class SuiteRunnerAndUITests(unittest.TestCase):
                     patch("core.test_suite.refresh_device", side_effect=lambda device: dict(device)),
                     patch("core.test_suite.hardware_helpers.read_descriptors", return_value=(True, DESCRIPTORS)),
                     patch("core.test_suite.hardware_helpers.cdc_check", return_value=(True, "port_accessible")),
+                    patch("core.database.history_database_path", return_value=Path(folder) / "usb_tests.db"),
                 ):
                     # Pass the injected refresh explicitly because default args are bound at definition time.
                     original = ApplicableSuite
@@ -939,7 +1072,7 @@ class SuiteRunnerAndUITests(unittest.TestCase):
             for name in ("run.pdf", "run.csv", "old.json", "notes.txt"):
                 Path(folder, name).write_text("fixture", encoding="utf-8")
             panel = ReportCenter()
-            self.addCleanup(panel.close)
+            self.addCleanup(self.cleanup_report_center, panel)
             panel.reports_dir = folder
             panel.load_reports()
             self.assertEqual(panel.table.rowCount(), 2)
@@ -951,6 +1084,90 @@ class SuiteRunnerAndUITests(unittest.TestCase):
                 panel.table.selectRow(0)
                 panel.open_report()
             self.assertIn(Path(open_file.call_args.args[0]).suffix, (".pdf", ".csv"))
+
+    def test_report_center_groups_types_and_refreshes_newest_while_visible(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for name, modified in (("old.pdf", 100), ("new.pdf", 200), ("latest.csv", 300)):
+                path = Path(folder, name)
+                path.write_text("fixture", encoding="utf-8")
+                os.utime(path, (modified, modified))
+            panel = ReportCenter()
+            self.addCleanup(self.cleanup_report_center, panel)
+            panel.reports_dir = folder
+            panel.show()
+            self.app.processEvents()
+            self.assertEqual(
+                [panel.table.item(row, 0).text() for row in range(panel.table.rowCount())],
+                ["new.pdf", "old.pdf", "latest.csv"],
+            )
+            panel.table.selectRow(1)
+            path = Path(folder, "newest.pdf")
+            path.write_text("fixture", encoding="utf-8")
+            os.utime(path, (400, 400))
+            QTest.qWait(1200)
+            self.assertEqual(panel.table.item(0, 0).text(), "newest.pdf")
+            self.assertEqual(panel.table.item(3, 0).text(), "latest.csv")
+            self.assertEqual(panel.selected_path().name, "old.pdf")
+
+    def test_report_center_deletes_only_confirmed_selected_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            pdf = Path(folder, "run.pdf")
+            csv_path = Path(folder, "run.csv")
+            pdf.write_text("pdf", encoding="utf-8")
+            csv_path.write_text("csv", encoding="utf-8")
+            panel = ReportCenter()
+            self.addCleanup(self.cleanup_report_center, panel)
+            panel.reports_dir = folder
+            panel.load_reports()
+            panel.table.selectRow(0)
+            with patch("ui.report_center.QMessageBox.question", return_value=QMessageBox.No):
+                panel.delete_report()
+            self.assertTrue(pdf.exists())
+            with patch("ui.report_center.QMessageBox.question", return_value=QMessageBox.Yes):
+                panel.delete_report()
+            self.assertFalse(pdf.exists())
+            self.assertTrue(csv_path.exists())
+            self.assertEqual(panel.table.rowCount(), 1)
+
+    def test_report_center_reports_delete_failure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder, "run.pdf")
+            path.write_text("pdf", encoding="utf-8")
+            panel = ReportCenter()
+            self.addCleanup(self.cleanup_report_center, panel)
+            panel.reports_dir = folder
+            panel.load_reports()
+            panel.table.selectRow(0)
+            with (
+                patch("ui.report_center.QMessageBox.question", return_value=QMessageBox.Yes),
+                patch("ui.report_center.QMessageBox.warning") as warning,
+                patch.object(Path, "unlink", side_effect=PermissionError("access denied")),
+            ):
+                panel.delete_report()
+            self.assertTrue(path.exists())
+            self.assertIn("access denied", warning.call_args.args[2])
+
+    def test_report_center_does_not_delete_changed_file_after_confirmation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder, "run.pdf")
+            path.write_text("before", encoding="utf-8")
+            panel = ReportCenter()
+            self.addCleanup(self.cleanup_report_center, panel)
+            panel.reports_dir = folder
+            panel.load_reports()
+            panel.table.selectRow(0)
+
+            def confirm(*_args):
+                path.write_text("changed report", encoding="utf-8")
+                return QMessageBox.Yes
+
+            with (
+                patch("ui.report_center.QMessageBox.question", side_effect=confirm),
+                patch("ui.report_center.QMessageBox.warning") as warning,
+            ):
+                panel.delete_report()
+            self.assertEqual(path.read_text(encoding="utf-8"), "changed report")
+            self.assertIn("changed", warning.call_args.args[2])
 
     def test_report_center_uses_only_usb_folder(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -969,7 +1186,7 @@ class SuiteRunnerAndUITests(unittest.TestCase):
                     self.assertEqual(panel.table.rowCount(), 1)
                     self.assertEqual(panel.table.item(0, 0).text(), "usb.pdf")
                 finally:
-                    panel.close()
+                    self.cleanup_report_center(panel)
             finally:
                 os.chdir(previous)
 

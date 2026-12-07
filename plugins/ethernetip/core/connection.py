@@ -44,13 +44,16 @@ class EIPConnection:
             self.socket = None
 
     def _receive(self, size: int, deadline: float) -> bytes:
+        connection = self.socket
+        if connection is None:
+            raise ProtocolError('Connection is unavailable.')
         result = bytearray()
         while len(result) < size:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError('Response deadline exceeded.')
-            self.socket.settimeout(remaining)
-            chunk = self.socket.recv(size - len(result))
+            connection.settimeout(remaining)
+            chunk = connection.recv(size - len(result))
             if not chunk:
                 raise ProtocolError('Connection closed during response.')
             result.extend(chunk)

@@ -43,7 +43,7 @@ mode never substitutes simulation for real I/O.
 
 Stress checks are separate selector entries requiring confirmation, not suite
 options or result rows. Active security probes, reconnect, manual serial
-console and firmware capture remain separate. All serial configuration and
+console and packet analysis remain separate. All serial configuration and
 manual communication use **Serial Console** only; the duplicate suite serial
 settings and HEX exchange controls have been removed. The suite never opens a
 serial port or sends protocol commands. Serial access and command/response
@@ -538,41 +538,20 @@ Communication devices provide pathways for external system interaction.
 
 ## Checks Performed
 
-### CDC Detection
-
-### COM Port Exposure
-
-### External Communication Availability
-
-### VID Verification
-
-### PID Verification
-
-### Connection Verification
+Checks whether a COM port is exposed and accessible. In Hardware mode, sends
+the configured read-only probe, if one is defined for the selected device.
+Unknown devices have no automatic command.
 
 ## Findings
 
-### Input Channel Available
+For the Micro Motion 5700, a valid Modbus Report Slave ID reply is recorded as
+an exposed capability, not a vulnerability. A matching Modbus exception is
+reported as a response, not a successful identification read. Missing,
+CRC-invalid, malformed or mismatched replies are inconclusive. The event log
+includes the transmitted and received bytes for manual investigation.
 
-Device accepts external communication.
-
-### Communication Interface Exposed
-
-Potential communication attack surface.
-
-## Risk Levels
-
-### LOW
-
-No communication interface exposed.
-
-### MEDIUM
-
-Communication interface available.
-
-### HIGH
-
-Bidirectional communication channel available.
+The Serial Console is separate: disconnect the automated review before
+connecting, then use device-documented commands and serial settings.
 
 ---
 

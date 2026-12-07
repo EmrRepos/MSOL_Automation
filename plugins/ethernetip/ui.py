@@ -12,6 +12,10 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
+if not getattr(sys, 'frozen', False):
+    sys.path.append(str(Path(__file__).resolve().parents[2]))
+
+from framework.release_info import about_text
 from modules.discovery import Discovery, Identity, validate_target
 from modules.fuzz_tests import FUZZ_CASES, FuzzTestRunner
 from modules.live_tests import DEFAULT_LIVE_CASES, LiveTestRunner, SelectedTestRunner, coverage_matrix
@@ -55,6 +59,11 @@ class AssessmentApp:
         root.geometry('1180x820')
         root.minsize(820, 650)
         root.configure(bg='#eef1f3')
+        menu_bar = tk.Menu(root)
+        help_menu = tk.Menu(menu_bar, tearoff=False)
+        help_menu.add_command(label='About', command=self.show_about)
+        menu_bar.add_cascade(label='Help', menu=help_menu)
+        root.configure(menu=menu_bar)
         self.events = queue.Queue()
         self.busy = False
         self.live_run = None
@@ -97,6 +106,13 @@ class AssessmentApp:
         self._build()
         self._refresh_catalog()
         self.poll_id = self.root.after(100, self._poll)
+
+    def show_about(self) -> None:
+        messagebox.showinfo(
+            'About EtherNet/IP',
+            about_text('EtherNet/IP Security Assessment Workbench'),
+            parent=self.root,
+        )
 
     def _style(self) -> None:
         style = ttk.Style(self.root)
@@ -1054,10 +1070,12 @@ class AssessmentApp:
             lines.extend([observation['classification'], observation['summary'], observation['limits'], ''])
         if not self.identities:
             lines.append('No identity evidence. This does not establish that the target is secure.')
-        policy = evaluate_policy(self.scope_target, self.mode, self.live_run, self.security_profile)
-        if not self.security_profile:
+        if self.scope_target is None:
+            lines.append('\nSecurity policy: Not assessed - assessment scope is not recorded.')
+        elif not self.security_profile:
             lines.append('\nSecurity policy: Not assessed - no approved policy supplied.')
         else:
+            policy = evaluate_policy(self.scope_target, self.mode, self.live_run, self.security_profile)
             lines.append(f"\nRead-access policy deviations: {policy['policy_violation_count']}")
             for check in policy['checks']:
                 if check['expected_access'] != 'unspecified':
@@ -1136,6 +1154,33 @@ class AssessmentApp:
         self.report_is_current = True
         self.open_report_button.configure(text=f'Open current report (#{number})', state='normal')
         self.status.set(f'Report #{number} saved | {path}')
+        return True
+
+    def export_report(self) -> bool:
+        if self.busy:
+            return False
+        if self._has_unsaved_review():
+            messagebox.showwarning('Unsaved review', 'Save the current review before exporting the report.',
+                                   parent=self.root)
+            return False
+        try:
+            report = self.build_report()
+            directory = Path.cwd() / 'reports' / 'ethernetip'
+            directory.mkdir(parents=True, exist_ok=True)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('Report not saved', str(exc), parent=self.root)
+            return False
+        path = filedialog.asksaveasfilename(
+            parent=self.root, initialdir=str(directory), defaultextension='.pdf',
+            filetypes=[('PDF report', '*.pdf'), ('JSON report', '*.json')])
+        if not path:
+            return False
+        try:
+            ReportGenerator().save(path, report, include_packet_evidence=self.include_evidence.get())
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('Export failed', str(exc), parent=self.root)
+            return False
+        self.status.set(f'Report exported | {path}')
         return True
 
     def open_current_report(self) -> bool:

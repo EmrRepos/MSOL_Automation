@@ -3,7 +3,6 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QTabWidget,
     QWidget,
-    QLabel,
     QFormLayout,
     QCheckBox,
     QSpinBox,

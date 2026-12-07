@@ -3,7 +3,7 @@
 ## 1. Overview
 
 A Windows desktop application for discovering USB serial/COM devices, running
-validation and security reviews, communicating over serial, capturing USB traffic,
+validation and security reviews, communicating over serial, analyzing USB captures,
 and exporting evidence for development teams.
 
 Device selection uses the connected device's identity, not a fixed VID/PID list.
@@ -15,11 +15,12 @@ sensitive information.
 - **Windows x64** with **Python 3.14 x64** installed; this is the CI-tested environment.
 - A USB serial/COM device and its manufacturer-approved Windows driver for live testing.
 - Internet access for the initial Python dependency installation.
-- **Optional:** Wireshark with USBPcap installed for firmware USB capture; restart Windows if requested.
-- **Capture only:** run the application from an administrator PowerShell terminal.
+- **For new USB captures:** use Wireshark with USBPcap; follow its installation
+  and permission requirements. This application does not record USB traffic.
 - **Firmware updates:** use the manufacturer's approved updater, firmware and maintenance procedure.
 
-Offline capture analysis does not require connected hardware or USBPcap to be running.
+Offline capture analysis does not require administrator rights, connected hardware,
+or USBPcap to be running.
 
 ## 3. Initial Setup
 
@@ -39,10 +40,10 @@ py -3.14 setup_environment.py
 
 These commands use the virtual environment directly; activation and PowerShell
 execution-policy changes are not required. Automated reports are saved in
-`reports/usb` under the current working directory, and history uses that
-working directory; device profiles are loaded from this plugin's directory.
-Source execution is the maintained workflow; executable build configuration is
-not maintained.
+`reports/usb` under the current working directory. Source-run history and device
+profiles are stored under this plugin's directory.
+For Windows executable builds and their different data location, see the
+[repository release instructions](../../README.md#build-windows-executables).
 
 ## 4. Project Architecture and Hardware Mode
 
@@ -63,12 +64,10 @@ USB_Pentest_Framework/
 |   |-- usb_class_mapper.py         # USB class labels
 |   |-- test_runner.py              # Execution, cancellation and reporting
 |   |-- test_suite.py               # Standard suite and revalidation
-|   |-- plugin_loader.py            # Plugin discovery
 |   |-- hardware_helpers.py         # USB/serial hardware operations
 |   |-- device_profile.py           # Device-specific serial profiles
 |   |-- serial_evidence.py          # Serial response evidence
 |   |-- findings.py                 # Security finding representation
-|   |-- firmware_capture.py         # Passive USBPcap recording
 |   |-- packet_analysis.py          # Offline USB packet analysis
 |   |-- report_generator.py         # PDF/CSV exports
 |   |-- report_paths.py             # Default report directory
@@ -82,7 +81,6 @@ USB_Pentest_Framework/
 |   |-- device_details_panel.py
 |   |-- test_panel.py
 |   |-- suite_results_panel.py
-|   |-- firmware_capture_panel.py
 |   |-- packet_analysis_dialog.py
 |   |-- report_center.py
 |   |-- log_panel.py
@@ -107,9 +105,7 @@ USB_Pentest_Framework/
 |-- device_profiles/                # JSON serial-protocol configuration
 |-- tests/                          # Unit and headless GUI tests
 |-- reports/usb/                    # Default PDF/CSV reports, relative to working directory
-|-- logs/                           # Local log files, where used
 |-- usb_tests.db                    # Local SQLite test history
-`-- .github/workflows/ci.yml         # Windows/Python CI
 ```
 
 ### What is Hardware mode?
@@ -117,7 +113,7 @@ USB_Pentest_Framework/
 - **On:** allows the selected profile to access real USB/serial hardware, subject to driver permissions.
 - **Off:** uses metadata-only behavior; the standard suite does not perform device I/O and hardware-dependent results remain BLOCKED.
 - **Serial Console:** connects manually with its own settings; it does not require Hardware mode.
-- **Capture and analysis:** separate workflows; Hardware mode does not start them.
+- **Packet analysis:** an offline workflow; Hardware mode does not start it.
 
 Do not replace a production device's driver just to obtain a passing descriptor
 result. Unavailable evidence is not a hardware pass.
@@ -142,11 +138,17 @@ result. Unavailable evidence is not a hardware pass.
 | Reconnect Validation | Runs the separate reconnect-observation workflow. |
 | Stability Validation | Performs repeated observations; not long-duration stability certification. |
 | Serial Console | Sends user-supplied ASCII/HEX and observes responses using configurable serial settings. |
-| Firmware USB Capture | Passively records whole-hub USB traffic while the user runs the vendor updater. |
-| Packet Security Analysis | Reviews supported USB captures for credential-like text, readable data, transfer issues and repeated payloads. |
+| Packet Security Analysis | Reviews Wireshark USBPcap captures for credential-like text, readable data, transfer issues and repeated payloads. |
 | Live Results and Event Log | Displays evidence, outcomes, durations, timestamped boundaries and check separators. |
-| Dashboard | Summarizes detected/authorized devices, test runs and passed results. |
+| Dashboard | Summarizes detected COM ports and session run counts: started, passed, failed and other outcomes. |
 | Reporting and History | Saves PDF/CSV evidence reports and automated test summaries in SQLite. |
+
+The CDC Security Review distinguishes a valid Modbus identification reply
+from an exception (such as Illegal Function). An exception confirms a reply,
+not a successful read; invalid or missing replies are inconclusive. The
+read-only probe does not establish that state-changing commands are accepted. For manual
+experiments, disconnect the automated test and use the Serial Console with
+device-documented commands and framing.
 
 The seven standard validations are grouped under **Standard USB Validation**,
 not duplicated as individual selector entries. Detailed profile documentation is
@@ -160,9 +162,19 @@ available in [TEST_PROFILES.md](TEST_PROFILES.md).
 2. Select its COM port and confirm the displayed identity.
 3. Disconnect the Serial Console and other applications using that port.
 4. Choose **Standard USB Validation** and enable **Hardware mode** for live access.
-5. Click **START TEST** and review the live results and event log.
-6. Wait for automatic completion and report saving; use **View Results** to reopen the latest session results.
-7. Open **Report Center** to view saved PDF/CSV reports.
+5. Click **START TEST** and review the live results in the **Standard USB Validation** tab.
+6. Switch to **Live Event Log** for the log, and wait for automatic completion and report saving.
+7. Click **VIEW REPORTS** to open Report Center and view saved PDF/CSV reports.
+
+On smaller windows, scroll the left sidebar to reach all test controls.
+The selected port remains selected when another port is detected; if it is
+disconnected, check the newly displayed selection before starting another run.
+The results tab opens automatically when the standard suite starts. **View Results**
+returns to the current or most recent suite results; other profiles show their
+detailed output in the event log.
+The dashboard counts overall runs in the current session, not individual checks.
+Blocked, skipped, cancelled, error and unknown outcomes appear under **Other outcomes**,
+not as passed or failed runs.
 
 Automated profiles finish automatically 10 seconds after their checks complete,
 whether results pass, fail, are blocked or are skipped. Report saving runs during
@@ -174,13 +186,16 @@ preserves completed results. The standard suite does not repeat the checks.
 
 - **Separate profiles:** select the required stress, security, reconnect or stability profile, then click START TEST; review any confirmation first.
 - **Serial Console:** select it, click START TEST, configure device-specific framing, then Connect; a missing reply does not prove rejection.
-- **Firmware capture:** open FIRMWARE USB CAPTURE, select the correct root hub and a new capture file, confirm authorization, start recording, perform the approved update externally, then Stop Capture.
-- **Packet analysis:** after capture stops, click Analyze Capture or browse to an existing capture, then Analyze and Save PDF/CSV; select an observation row for packet evidence.
+- **Packet analysis:** use Wireshark with USBPcap to capture authorized traffic,
+  stop recording, and save it as a classic USBPcap `.pcap` file, not PCAPNG.
+  Open **USB PACKET ANALYSIS**, browse to the completed file, then click
+  **Analyze and Save PDF/CSV**; select an observation row for packet evidence.
 
-Capture records every device on the selected hub and may include sensitive
-traffic. It does not launch the updater, send commands or flash firmware.
-Automated tests and serial connections are blocked during capture.
-**STOP TEST does not stop capture or the vendor updater.**
+USBPcap captures may include traffic from every device on the selected hub,
+including sensitive data; isolate the target where possible and protect the file.
+Stop local tests and disconnect the Serial Console before a firmware update.
+The application does not control Wireshark or the vendor updater: **STOP TEST**
+does not stop either of them. Use the manufacturer's approved update procedure.
 
 ### Interpreting results
 
@@ -208,34 +223,42 @@ analysis cannot guarantee detection of every vulnerability.
 
 ## 7. Supported Report Formats
 
-- **PDF:** readable summaries, evidence, limitations and abbreviation definitions.
+- **PDF:** summaries, outcome meanings, review actions, device details and
+  evidence. The suite overview uses green for PASS, red for FAIL, orange for
+  BLOCKED and blue-grey for SKIPPED alongside text labels; detailed evidence and definitions follow.
 - **CSV:** tabular results with labelled evidence for further review.
 - **JSON reports are not generated.** Device-profile JSON remains configuration.
 
-Standard validation saves the following pair in `reports/usb` relative to the
-working directory, replacing the previous pair on each run:
+Automated validation saves each PDF/CSV pair in `reports/usb` relative to the
+working directory, using the local date:
 
 ```text
-USB_Suite_Validation_Report.pdf
-USB_Suite_Validation_Report.csv
+USB_Report_YYYY-MM-DD.pdf
+USB_Report_YYYY-MM-DD.csv
 ```
 
-Independent test profiles use timestamped report names in the same folder.
-Packet analysis defaults to that folder but allows another destination and
-confirms replacement of existing PDF/CSV reports. Older reports are not moved.
-Report Center lists PDF/CSV in `reports/usb`; reports saved elsewhere can be
-opened from their chosen location.
+Additional reports on the same day get a numbered suffix such as `_2`; existing
+reports are not replaced. Packet analysis suggests the same naming format but
+allows another destination and confirms replacement of existing PDF/CSV reports.
+Older reports are not moved.
+Report Center lists PDFs first and CSVs second, newest first within each group,
+and refreshes while open. Select a report to open it or permanently delete that
+individual file after confirmation; deleting one format does not delete its pair.
+Reports saved elsewhere can be opened from their chosen location.
 Export errors are explicitly logged.
 
 ## 8. Test History
 
-Automated test summaries are stored locally in the SQLite database `usb_tests.db`,
-including timestamp, device name, profile and result. Standard validation adds
-one suite summary; detailed evidence remains in its reports.
+For source runs, automated test summaries are stored in `plugins/usb/usb_tests.db`,
+regardless of the working directory. The packaged executable uses
+`%LOCALAPPDATA%\USB_Pentest_Framework\usb_tests.db`. Existing root databases
+are not moved or merged automatically. History includes timestamp, device name,
+profile and result. Standard validation adds one suite summary; detailed
+evidence remains in its reports.
 
 Manual Serial Console sessions and offline packet analysis do not create
 automated test-history entries. Keep the database and required reports when
-archiving results; the standard suite report pair is replaced by the next run.
+archiving results.
 
 ## Development and CI
 
@@ -264,4 +287,6 @@ USB Validation & Security Testing Console Development Project
 
 ## Version
 
-Current Version: v1.0
+Choose **Help > About** in the application to see the version embedded in
+your build. Release versions are maintained in
+[`framework/release_info.py`](../../framework/release_info.py).

@@ -4,19 +4,20 @@ import os
 import struct
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 from PySide6.QtPdf import QPdfDocument
 
-from core.firmware_capture import FirmwareCapture, SNAPLEN
-from core.packet_analysis import AnalysisCancelled, AnalysisError, analyze_capture
+from core.packet_analysis import AnalysisCancelled, AnalysisError, SNAPLEN, analyze_capture
 from core.report_generator import ReportGenerator
-from ui.firmware_capture_panel import FirmwareCapturePanel
+from ui.main_window import MainWindow
 from ui.packet_analysis_dialog import AnalysisWorker, PacketAnalysisDialog
 
 
@@ -262,6 +263,9 @@ class AnalysisTests(unittest.TestCase):
         doc.close()
         self.assertIn(result.sha256, text.replace("\n", ""))
         self.assertIn("NEEDS REVIEW", text)
+        self.assertLess(text.index("Summary"), text.index("Action required"))
+        self.assertLess(text.index("Action required"), text.index("Findings and observations"))
+        self.assertLess(text.index("Findings and observations"), text.index("coverage and limitations"))
         self.assertNotIn("TestSecret123", text)
         self.assertNotIn("TestSecret123", Path(paths["csv"]).read_text(encoding="utf-8"))
         self.assertFalse(list(self.root.glob("*.json")))
@@ -311,6 +315,11 @@ class AnalysisUITests(unittest.TestCase):
         self.source = self.root / "capture.pcap"
         self.source.write_bytes(header() + record())
 
+    def cleanup_window(self, window):
+        window.close()
+        window.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
     def test_worker_runs_offline_and_produces_reports(self):
         worker = AnalysisWorker(str(self.source), self.root / "analysis.pdf")
         completed, failed = [], []
@@ -341,8 +350,22 @@ class AnalysisUITests(unittest.TestCase):
         self.assertFalse((self.root / "analysis.csv").exists())
 
     def test_dialog_analysis_finish_and_evidence_selection(self):
-        dialog = PacketAnalysisDialog(capture_path=str(self.source))
-        self.addCleanup(dialog.close)
+        with (
+            patch("core.test_runner.TestHistoryDB"),
+            patch("core.test_runner.ReportGenerator"),
+            patch("ui.com_port_panel.COMPortPanel.start_monitoring"),
+        ):
+            window = MainWindow()
+        self.addCleanup(self.cleanup_window, window)
+        window.toolbar.analysis_btn.click()
+        dialog = window.analysis_dialog
+        self.assertIsNotNone(dialog)
+        with patch(
+            "ui.packet_analysis_dialog.QFileDialog.getOpenFileName",
+            return_value=(str(self.source), ""),
+        ):
+            dialog.btn_browse.click()
+        self.assertEqual(dialog.source_box.text(), str(self.source))
         with patch(
             "ui.packet_analysis_dialog.QFileDialog.getSaveFileName",
             return_value=(str(self.root / "analysis.pdf"), ""),
@@ -368,20 +391,25 @@ class AnalysisUITests(unittest.TestCase):
             os.chdir(self.root)
             dialog = Mock()
             dialog.worker = None
-            dialog.capture_busy.return_value = False
             dialog.source_box.text.return_value = str(self.source)
             with patch("ui.packet_analysis_dialog.QFileDialog.getSaveFileName",
                        return_value=("", "")) as save:
                 PacketAnalysisDialog.start_analysis(dialog)
-            self.assertEqual(Path(save.call_args.args[2]).parent, self.root / "reports" / "usb")
+            suggested = Path(save.call_args.args[2])
+            self.assertEqual(suggested.parent, self.root / "reports" / "usb")
+            self.assertEqual(suggested.name, f"USB_Report_{datetime.now():%Y-%m-%d}.pdf")
             self.assertTrue((self.root / "reports" / "usb").is_dir())
+            suggested.with_suffix(".csv").write_text("existing", encoding="utf-8")
+            with patch("ui.packet_analysis_dialog.QFileDialog.getSaveFileName",
+                       return_value=("", "")) as save:
+                PacketAnalysisDialog.start_analysis(dialog)
+            self.assertEqual(Path(save.call_args.args[2]).name, f"USB_Report_{datetime.now():%Y-%m-%d}_2.pdf")
         finally:
             os.chdir(previous)
 
     def test_dialog_reports_default_directory_creation_failure(self):
         dialog = Mock()
         dialog.worker = None
-        dialog.capture_busy.return_value = False
         dialog.source_box.text.return_value = str(self.source)
         with patch("ui.packet_analysis_dialog.REPORT_DIR") as directory, \
              patch("ui.packet_analysis_dialog.QFileDialog.getSaveFileName") as save:
@@ -391,25 +419,26 @@ class AnalysisUITests(unittest.TestCase):
         self.assertIn("denied", dialog.analysis_error.call_args.args[0])
         save.assert_not_called()
 
-    def test_active_capture_is_blocked_and_original_cannot_be_overwritten(self):
-        dialog = PacketAnalysisDialog(capture_busy=lambda: True)
-        with patch("ui.packet_analysis_dialog.QMessageBox.warning") as warning:
-            dialog.start_analysis()
-        warning.assert_called_once()
-        self.assertIsNone(dialog.worker)
-        dialog = PacketAnalysisDialog(capture_path=str(self.root / "capture.pdf"))
-        Path(dialog.source_box.text()).write_bytes(header() + record())
+    def test_source_capture_cannot_be_overwritten_by_report(self):
+        source = self.root / "capture.pdf"
+        source.write_bytes(header() + record())
+        dialog = PacketAnalysisDialog(capture_path=str(source))
+        self.addCleanup(self.cleanup_window, dialog)
         with (
             patch("ui.packet_analysis_dialog.QFileDialog.getSaveFileName",
                   return_value=(dialog.source_box.text(), "")),
-            patch("ui.packet_analysis_dialog.QMessageBox.warning") as warning,
+            patch.object(dialog, "analysis_error") as analysis_error,
         ):
             dialog.start_analysis()
-        warning.assert_called_once()
+        analysis_error.assert_called_once_with(
+            "Report destinations must not overwrite the source capture."
+        )
+        self.assertEqual(source.read_bytes(), header() + record())
         self.assertIsNone(dialog.worker)
 
     def test_overwrite_requires_confirmation_for_either_report(self):
         dialog = PacketAnalysisDialog(capture_path=str(self.source))
+        self.addCleanup(self.cleanup_window, dialog)
         report = self.root / "existing.pdf"
         report.with_suffix(".csv").write_text("keep", encoding="utf-8")
         with (
@@ -422,35 +451,23 @@ class AnalysisUITests(unittest.TestCase):
         self.assertIsNone(dialog.worker)
         self.assertEqual(report.with_suffix(".csv").read_text(encoding="utf-8"), "keep")
 
-    def test_capture_panel_analysis_button_and_busy_close_guard(self):
-        capture = FirmwareCapture(executable="USBPcapCMD.exe")
-        capture.output_path = self.source
-        panel = FirmwareCapturePanel(capture=capture)
-        self.addCleanup(panel.timer.stop)
-        panel.open_analysis()
-        dialog = panel.analysis_dialog
-        assert dialog is not None
-        self.assertEqual(dialog.source_box.text(), str(self.source))
+    def test_main_window_waits_for_analysis_to_stop_before_closing(self):
+        with (
+            patch("core.test_runner.TestHistoryDB"),
+            patch("core.test_runner.ReportGenerator"),
+            patch("ui.com_port_panel.COMPortPanel.start_monitoring"),
+        ):
+            window = MainWindow()
+        self.addCleanup(self.cleanup_window, window)
+        window.open_packet_analysis()
+        dialog = window.analysis_dialog
+        self.assertIsNotNone(dialog)
         worker = Mock()
         dialog.worker = worker
-        panel.update_controls()
-        self.assertFalse(panel.btn_start.isEnabled())
-        with patch.object(panel, "report_error") as error:
-            panel.start_capture()
-        error.assert_called_once()
-        dialog.show()
-        self.assertFalse(dialog.close())
+        self.assertFalse(window.close())
         worker.requestInterruption.assert_called()
         dialog.worker = None
-        dialog.close()
-        capture.active = True
-        panel.update_controls()
-        self.assertFalse(panel.btn_analyze.isEnabled())
-        with patch.object(panel, "report_error") as error:
-            panel.open_analysis()
-        error.assert_called_once()
-        capture.active = False
-        panel.close()
+        self.assertTrue(window.close())
 
 
 if __name__ == "__main__":

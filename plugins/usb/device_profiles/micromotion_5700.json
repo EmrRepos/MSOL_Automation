@@ -14,11 +14,12 @@
   "commands": [
     {
       "name": "Service port reachability (Report Slave ID)",
+      "protocol": "modbus_rtu",
       "payload": "hex:6f 11",
       "append_crc": true,
       "verify_crc": true,
       "required": true,
-      "notes": "A Modbus exception reply is an acceptable pass: it proves the device received and answered a correctly framed request."
+      "notes": "A valid Modbus exception confirms a response, not a successful identification read."
     }
   ]
 }
