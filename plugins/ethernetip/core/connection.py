@@ -59,16 +59,37 @@ class EIPConnection:
 
     def exchange(self, command: int, payload: bytes = b'', session: int = 0,
                  expect_response: bool = True) -> tuple[int, bytes]:
+        return self._exchange(command, payload, session, expect_response)
+
+    def exchange_negative(self, case_id: str, session: int = 0) -> tuple[int, bytes]:
+        if case_id == 'FUZ-05':
+            return self._exchange(0xFFFF, b'', 0, True)
+        if case_id == 'FUZ-06':
+            return self._exchange(0x0004, b'', 0, True, request_options=1)
+        if case_id == 'FUZ-07':
+            return self._exchange(0x0004, b'', 0, True, declared_length=1)
+        if case_id == 'FUZ-08':
+            if not session:
+                raise ValueError('A previously registered session is required.')
+            request = bytes.fromhex('0e03200124013001')
+            payload = struct.pack('<IHHHHHH', 0, 0, 2, 0, 0, 0x00B2, len(request)) + request
+            return self._exchange(0x006F, payload, session, True)
+        raise ValueError('Unknown encapsulation or session-negative case.')
+
+    def _exchange(self, command: int, payload: bytes, session: int, expect_response: bool,
+                  *, request_options: int = 0, declared_length: int | None = None) -> tuple[int, bytes]:
         if self.socket is None or self.broken:
             raise ProtocolError('Connection is unavailable.')
         if len(payload) > MAX_PAYLOAD:
             raise ValueError('Request exceeds the payload limit.')
         context = bytes(8) if command == LIST_IDENTITY else secrets.token_bytes(8)
-        request = HEADER.pack(command, len(payload), session, 0, context, 0) + payload
+        length = len(payload) if declared_length is None else declared_length
+        request = HEADER.pack(command, length, session, 0, context, request_options) + payload
         started = time.monotonic()
         deadline = started + self.timeout
         record = {
             'timestamp_utc': datetime.now(timezone.utc).isoformat(),
+            'transport': 'TCP',
             'command': f'0x{command:04X}', 'request_hex': request.hex(),
             'response_hex': '', 'error': None,
         }

@@ -3,6 +3,7 @@ import socket
 import struct
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 
 HEADER = struct.Struct('<HHII8sI')
@@ -12,6 +13,13 @@ MAX_PAYLOAD = 16384
 
 class DiscoveryError(ValueError):
     pass
+
+
+class UDPDiscoveryError(DiscoveryError):
+    def __init__(self, message: str, exchange: dict, *, transport_error: bool = False) -> None:
+        self.exchange = exchange
+        self.transport_error = transport_error
+        super().__init__(message)
 
 
 @dataclass(frozen=True)
@@ -98,6 +106,62 @@ def _receive_exact(connection: socket.socket, size: int, deadline: float) -> byt
 
 
 class Discovery:
+    def discover_udp(self, target: str, timeout: float = 3.0) -> tuple[list[Identity], dict]:
+        address = validate_target(target)
+        if not 0.2 <= timeout <= 5.0:
+            raise DiscoveryError('Timeout must be between 0.2 and 5 seconds.')
+        context = bytes(8)
+        request = HEADER.pack(LIST_IDENTITY, 0, 0, 0, context, 0)
+        started = time.monotonic()
+        exchange = {
+            'timestamp_utc': datetime.now(timezone.utc).isoformat(),
+            'transport': 'UDP',
+            'destination': f'{address}:44818',
+            'command': f'0x{LIST_IDENTITY:04X}',
+            'request_hex': request.hex(),
+            'response_hex': '',
+            'response_source': None,
+            'error': None,
+        }
+        connection = None
+        try:
+            connection = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            connection.settimeout(timeout)
+            connection.sendto(request, (address, 44818))
+            response, source = connection.recvfrom(HEADER.size + MAX_PAYLOAD + 1)
+            exchange['response_hex'] = response.hex()
+            exchange['response_source'] = f'{source[0]}:{source[1]}'
+            if source[0] != address or source[1] != 44818:
+                raise DiscoveryError('UDP response source does not match the requested target and port.')
+            if len(response) < HEADER.size:
+                raise DiscoveryError('UDP ListIdentity response is shorter than the encapsulation header.')
+            command, size, session, status, echoed_context, options = HEADER.unpack_from(response)
+            if size > MAX_PAYLOAD:
+                raise DiscoveryError('UDP identity response exceeds the size limit.')
+            if len(response) != HEADER.size + size:
+                raise DiscoveryError('UDP response length does not match its encapsulation header.')
+            if command != LIST_IDENTITY or echoed_context != context:
+                raise DiscoveryError('UDP response does not match the ListIdentity request.')
+            if status:
+                raise DiscoveryError(f'UDP encapsulation error: 0x{status:08X}.')
+            if session or options:
+                raise DiscoveryError('Unexpected session or options in UDP identity response.')
+            identities = parse_identity_payload(response[HEADER.size:])
+            if not identities:
+                raise DiscoveryError('UDP response contained no valid identity items.')
+            return identities, exchange
+        except UDPDiscoveryError:
+            raise
+        except (OSError, DiscoveryError) as exc:
+            exchange['error'] = str(exc)
+            raise UDPDiscoveryError(
+                str(exc), exchange, transport_error=isinstance(exc, OSError)
+            ) from exc
+        finally:
+            if connection is not None:
+                connection.close()
+            exchange['elapsed_ms'] = round((time.monotonic() - started) * 1000, 3)
+
     def discover(self, target: str, timeout: float = 3.0) -> list[Identity]:
         address = validate_target(target)
         if not 0.2 <= timeout <= 5.0:

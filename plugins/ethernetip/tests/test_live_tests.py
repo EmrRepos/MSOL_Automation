@@ -1,11 +1,12 @@
+import socket
 import struct
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from modules.live_tests import LIVE_CASES, LiveTestRunner, SelectedTestRunner, coverage_matrix, parse_discovery_items
 from modules.fuzz_tests import FUZZ_CASES, FuzzTestRunner
-from modules.discovery import HEADER
+from modules.discovery import HEADER, LIST_IDENTITY
 from test_discovery import identity_payload
 from test_protocol import SimulatedSocket
 
@@ -50,7 +51,10 @@ class LiveSuiteTests(unittest.TestCase):
         run = self.run_device(device)
         self.assertEqual(run['outcome'], 'completed')
         self.assertEqual(len(run['test_results']), len(LIVE_CASES))
-        self.assertTrue(all(result['status'] == 'observed' for result in run['test_results']))
+        self.assertTrue(all(result['status'] == 'observed' for result in run['test_results']
+                            if result['id'] != 'ENIP-06'))
+        self.assertEqual(next(result for result in run['test_results']
+                              if result['id'] == 'ENIP-06')['status'], 'not_run')
         self.assertEqual(len(device.commands), 12)
         self.assertEqual(device.commands.count(0x65), 1)
         self.assertEqual(device.commands[-1], 0x66)
@@ -82,6 +86,62 @@ class LiveSuiteTests(unittest.TestCase):
                         self.assertEqual(result['status'], 'not_run')
                         self.assertEqual(result['detail'], 'Not selected for this run.')
 
+    def test_udp_case_is_single_target_and_does_not_open_tcp(self):
+        payload = identity_payload()
+        response = HEADER.pack(LIST_IDENTITY, len(payload), 0, 0, bytes(8), 0) + payload
+        datagram = MagicMock()
+        datagram.recvfrom.return_value = (response, ('192.0.2.10', 44818))
+        with patch('modules.discovery.socket.socket', return_value=datagram) as create_socket, patch(
+            'core.connection.socket.create_connection'
+        ) as connect:
+            run = LiveTestRunner().run('192.0.2.10', 'Lab', True, case_id='ENIP-06')
+
+        connect.assert_not_called()
+        create_socket.assert_called_once_with(socket.AF_INET, socket.SOCK_DGRAM)
+        datagram.sendto.assert_called_once()
+        self.assertEqual(datagram.sendto.call_args.args[0][:2], struct.pack('<H', 0x0063))
+        self.assertEqual(datagram.sendto.call_args.args[1], ('192.0.2.10', 44818))
+        self.assertEqual(run['limits']['max_requests'], 1)
+        self.assertEqual(run['limits']['max_sessions'], 0)
+        udp_result = next(item for item in run['test_results'] if item['id'] == 'ENIP-06')
+        self.assertEqual(udp_result['status'], 'observed')
+        self.assertEqual(udp_result['exchange_indices'], [0])
+        self.assertEqual(run['exchanges'][0]['transport'], 'UDP')
+        self.assertEqual(run['identities'][0]['product_name'], 'Lab PLC')
+
+    def test_mixed_tcp_udp_case_keeps_exchange_indices_stable(self):
+        payload = identity_payload()
+        response = HEADER.pack(LIST_IDENTITY, len(payload), 0, 0, bytes(8), 0) + payload
+        datagram = MagicMock()
+        datagram.recvfrom.return_value = (response, ('192.0.2.10', 44818))
+        device = DeviceSocket()
+        with patch('core.connection.socket.create_connection', return_value=device), patch(
+            'modules.discovery.socket.socket', return_value=datagram
+        ), patch('threading.Event.wait', return_value=False):
+            run = LiveTestRunner().run('192.0.2.10', 'Lab', True, case_ids=('ENIP-01', 'ENIP-06'))
+
+        results = {item['id']: item for item in run['test_results']}
+        self.assertEqual(results['ENIP-01']['exchange_indices'], [0])
+        self.assertEqual(results['ENIP-06']['exchange_indices'], [1])
+        self.assertEqual([item['transport'] for item in run['exchanges']], ['TCP', 'UDP'])
+        self.assertEqual(run['limits']['max_requests'], 13)
+
+    def test_udp_timeout_is_inconclusive_and_preserves_request_evidence(self):
+        datagram = MagicMock()
+        datagram.recvfrom.side_effect = TimeoutError('timed out')
+        with patch('modules.discovery.socket.socket', return_value=datagram), patch(
+            'core.connection.socket.create_connection'
+        ) as connect:
+            run = LiveTestRunner().run('192.0.2.10', 'Lab', True, case_id='ENIP-06')
+
+        connect.assert_not_called()
+        self.assertEqual(run['outcome'], 'incomplete')
+        udp_result = next(item for item in run['test_results'] if item['id'] == 'ENIP-06')
+        self.assertEqual(udp_result['status'], 'inconclusive')
+        self.assertEqual(udp_result['exchange_indices'], [0])
+        self.assertEqual(run['exchanges'][0]['response_hex'], '')
+        self.assertTrue(run['exchanges'][0]['request_hex'])
+
     def test_list_identity_accepts_device_zero_sender_context(self):
         device = DeviceSocket()
         original_send = device.sendall
@@ -105,7 +165,10 @@ class LiveSuiteTests(unittest.TestCase):
 
         self.assertEqual(HEADER.unpack(device.requests[0][:24])[4], bytes(8))
         self.assertEqual(run['outcome'], 'completed')
-        self.assertTrue(all(result['status'] == 'observed' for result in run['test_results']))
+        self.assertTrue(all(result['status'] == 'observed' for result in run['test_results']
+                            if result['id'] != 'ENIP-06'))
+        self.assertEqual(next(result for result in run['test_results']
+                              if result['id'] == 'ENIP-06')['status'], 'not_run')
         self.assertEqual(len(device.commands), 12)
 
     def test_unavailable_session_makes_selected_case_incomplete(self):
@@ -314,6 +377,102 @@ class FuzzSuiteTests(unittest.TestCase):
         with patch('core.connection.socket.create_connection') as connect, self.assertRaises(ValueError):
             FuzzTestRunner().run('192.0.2.10', 'Lab', True, fuzz_authorized=True, case_id='FUZ-99')
         connect.assert_not_called()
+
+    def test_selected_encapsulation_cases_send_exact_headers_and_record_rejections(self):
+        for case_id, command, options in (('FUZ-05', 0xFFFF, 0), ('FUZ-06', 0x0004, 1)):
+            with self.subTest(case_id=case_id):
+                device = SimulatedSocket()
+                original_send = device.sendall
+
+                def reject(request):
+                    original_send(request)
+                    if HEADER.unpack(request[:24])[0] == command:
+                        reply = bytearray(device.buffer)
+                        struct.pack_into('<I', reply, 8, 1)
+                        device.buffer = bytes(reply)
+
+                with patch.object(device, 'sendall', side_effect=reject), patch(
+                    'core.connection.socket.create_connection', return_value=device
+                ), patch('threading.Event.wait', return_value=False):
+                    run = FuzzTestRunner().run('192.0.2.10', 'Lab', True, fuzz_authorized=True, case_id=case_id)
+                result = next(item for item in run['test_results'] if item['id'] == case_id)
+                header = HEADER.unpack(device.requests[1][:24])
+                self.assertEqual((header[0], header[1], header[5]), (command, 0, options))
+                self.assertEqual(result['status'], 'observed')
+                self.assertEqual(result['encapsulation_status'], '0x00000001')
+                self.assertEqual(run['outcome'], 'completed')
+                self.assertEqual(device.commands, [0x65, command, 0x66])
+                self.assertEqual(result['exchange_indices'], [1])
+
+    def test_unregistered_handle_case_records_cleanup_and_reuse(self):
+        device = SimulatedSocket()
+        with patch('core.connection.socket.create_connection', return_value=device), patch(
+            'threading.Event.wait', return_value=False
+        ):
+            run = FuzzTestRunner().run('192.0.2.10', 'Lab', True, fuzz_authorized=True, case_id='FUZ-08')
+        result = next(item for item in run['test_results'] if item['id'] == 'FUZ-08')
+        self.assertEqual(device.commands, [0x65, 0x66, 0x6F])
+        self.assertEqual(HEADER.unpack(device.requests[-1][:24])[2], 123)
+        self.assertEqual(device.requests[-1][-8:], bytes.fromhex('0e03200124013001'))
+        self.assertEqual(result['exchange_indices'], [1, 2])
+        self.assertEqual(result['status'], 'observed')
+        self.assertEqual(result['general_status'], '0x00')
+        self.assertIn('Not an authentication verdict', result['detail'])
+        self.assertTrue(device.closed)
+
+    def test_unregistered_handle_rejection_is_observation(self):
+        device = SimulatedSocket()
+        original_send = device.sendall
+
+        def reject(request):
+            original_send(request)
+            if HEADER.unpack(request[:24])[0] == 0x6F:
+                reply = bytearray(device.buffer)
+                struct.pack_into('<I', reply, 8, 0x64)
+                device.buffer = bytes(reply)
+
+        with patch.object(device, 'sendall', side_effect=reject), patch(
+            'core.connection.socket.create_connection', return_value=device
+        ), patch('threading.Event.wait', return_value=False):
+            run = FuzzTestRunner().run('192.0.2.10', 'Lab', True, fuzz_authorized=True, case_id='FUZ-08')
+        result = next(item for item in run['test_results'] if item['id'] == 'FUZ-08')
+        self.assertEqual(result['status'], 'observed')
+        self.assertEqual(result['encapsulation_status'], '0x00000064')
+        self.assertEqual(device.commands, [0x65, 0x66, 0x6F])
+
+    def test_incomplete_frame_timeout_is_inconclusive_and_skips_cleanup(self):
+        device = SimulatedSocket()
+        original_recv = device.recv
+
+        def timeout(size):
+            if device.commands[-1] == 0x04:
+                raise TimeoutError('Incomplete frame timed out')
+            return original_recv(size)
+
+        with patch.object(device, 'recv', side_effect=timeout), patch(
+            'core.connection.socket.create_connection', return_value=device
+        ), patch('threading.Event.wait', return_value=False):
+            run = FuzzTestRunner().run('192.0.2.10', 'Lab', True, fuzz_authorized=True, case_id='FUZ-07')
+        result = next(item for item in run['test_results'] if item['id'] == 'FUZ-07')
+        self.assertEqual(HEADER.unpack(device.requests[-1][:24])[1], 1)
+        self.assertEqual(len(device.requests[-1]), 24)
+        self.assertEqual(device.commands, [0x65, 0x04])
+        self.assertEqual(result['status'], 'inconclusive')
+        self.assertEqual(run['outcome'], 'incomplete')
+        self.assertIn('remote session cleanup is unverified', run['stop_reason'])
+        self.assertTrue(device.closed)
+
+    def test_incomplete_frame_response_still_reports_unverified_cleanup(self):
+        device = SimulatedSocket()
+        with patch('core.connection.socket.create_connection', return_value=device), patch(
+            'threading.Event.wait', return_value=False
+        ):
+            run = FuzzTestRunner().run('192.0.2.10', 'Lab', True, fuzz_authorized=True, case_id='FUZ-07')
+        result = next(item for item in run['test_results'] if item['id'] == 'FUZ-07')
+        self.assertEqual(result['status'], 'observed')
+        self.assertEqual(run['outcome'], 'incomplete')
+        self.assertIn('remote session cleanup is unverified', run['stop_reason'])
+        self.assertEqual(device.commands, [0x65, 0x04])
 
     def test_progress_reports_fuzz_case_results(self):
         messages = []

@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from modules.discovery import (
-    HEADER, LIST_IDENTITY, Discovery, DiscoveryError,
+    HEADER, LIST_IDENTITY, Discovery, DiscoveryError, UDPDiscoveryError,
     parse_identity_payload, validate_target,
 )
 
@@ -103,6 +103,71 @@ class DiscoveryTests(unittest.TestCase):
         with patch('modules.discovery.socket.create_connection', return_value=connection):
             with self.assertRaises(DiscoveryError):
                 Discovery().discover('192.0.2.10')
+
+    def test_udp_discovery_sends_one_unicast_request_and_records_evidence(self):
+        response_payload = identity_payload()
+        response = HEADER.pack(LIST_IDENTITY, len(response_payload), 0, 0, bytes(8), 0) + response_payload
+        connection = MagicMock()
+        connection.recvfrom.return_value = (response, ('192.0.2.10', 44818))
+        with patch('modules.discovery.socket.socket', return_value=connection) as create_socket:
+            identities, exchange = Discovery().discover_udp('192.0.2.10')
+
+        self.assertEqual(len(identities), 1)
+        self.assertEqual(identities[0].product_name, 'Lab PLC')
+        create_socket.assert_called_once_with(socket.AF_INET, socket.SOCK_DGRAM)
+        connection.sendto.assert_called_once_with(
+            HEADER.pack(LIST_IDENTITY, 0, 0, 0, bytes(8), 0), ('192.0.2.10', 44818)
+        )
+        self.assertEqual(exchange['transport'], 'UDP')
+        self.assertEqual(exchange['destination'], '192.0.2.10:44818')
+        self.assertEqual(exchange['response_source'], '192.0.2.10:44818')
+        self.assertEqual(exchange['response_hex'], response.hex())
+        self.assertGreaterEqual(exchange['elapsed_ms'], 0)
+        connection.close.assert_called_once()
+
+    def test_udp_discovery_rejects_malformed_or_wrong_source_responses(self):
+        valid_payload = identity_payload()
+        valid_response = HEADER.pack(LIST_IDENTITY, len(valid_payload), 0, 0, bytes(8), 0) + valid_payload
+        cases = (
+            (b'short', ('192.0.2.10', 44818)),
+            (valid_response, ('192.0.2.11', 44818)),
+            (valid_response, ('192.0.2.10', 44819)),
+            (HEADER.pack(LIST_IDENTITY, 16385, 0, 0, bytes(8), 0), ('192.0.2.10', 44818)),
+            (HEADER.pack(LIST_IDENTITY, len(valid_payload) + 1, 0, 0, bytes(8), 0) + valid_payload,
+             ('192.0.2.10', 44818)),
+            (HEADER.pack(1, len(valid_payload), 0, 0, bytes(8), 0) + valid_payload,
+             ('192.0.2.10', 44818)),
+        )
+        for response, source in cases:
+            connection = MagicMock()
+            connection.recvfrom.return_value = (response, source)
+            with self.subTest(source=source, response_length=len(response)), patch(
+                'modules.discovery.socket.socket', return_value=connection
+            ):
+                with self.assertRaises(UDPDiscoveryError) as error:
+                    Discovery().discover_udp('192.0.2.10')
+            self.assertEqual(error.exception.exchange['response_hex'], response.hex())
+            self.assertTrue(error.exception.exchange['error'])
+            connection.close.assert_called_once()
+
+    def test_udp_discovery_timeout_is_captured_as_transport_evidence(self):
+        connection = MagicMock()
+        connection.recvfrom.side_effect = TimeoutError('timed out')
+        with patch('modules.discovery.socket.socket', return_value=connection):
+            with self.assertRaises(UDPDiscoveryError) as error:
+                Discovery().discover_udp('192.0.2.10', timeout=0.5)
+        self.assertTrue(error.exception.transport_error)
+        self.assertEqual(error.exception.exchange['request_hex'],
+                         HEADER.pack(LIST_IDENTITY, 0, 0, 0, bytes(8), 0).hex())
+        self.assertEqual(error.exception.exchange['response_hex'], '')
+        self.assertIn('timed out', error.exception.exchange['error'])
+
+    def test_udp_validation_precedes_socket_creation(self):
+        with patch('modules.discovery.socket.socket') as create_socket:
+            for target, timeout in (('example.com', 3.0), ('192.0.2.10', 0), ('192.0.2.10', 6)):
+                with self.subTest(target=target, timeout=timeout), self.assertRaises(DiscoveryError):
+                    Discovery().discover_udp(target, timeout)
+            create_socket.assert_not_called()
 
 
 if __name__ == '__main__':

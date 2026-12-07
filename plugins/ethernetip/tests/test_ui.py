@@ -3,6 +3,7 @@ import json
 import tempfile
 import tkinter as tk
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from ui import AssessmentApp
@@ -62,24 +63,6 @@ class UITests(unittest.TestCase):
         self.app.run_offline_write_simulation()
         self.assertEqual(self.app.write_simulation_report.name, 'ethernet-ip-write-simulation_2.pdf')
 
-    def test_loading_policy_is_offline_and_cannot_relabel_existing_evidence(self):
-        self.app.operator.set('Lab / ticket')
-        path = Path(self.report_directory.name) / 'policy.json'
-        path.write_text(json.dumps({
-            'name': 'Lab policy', 'target': '192.0.2.10', 'policy_reference': 'Approved policy',
-            'network_vantage': 'Test VLAN', 'read_access': {'CIP-01': 'deny'},
-        }), encoding='utf-8')
-        with patch('ui.filedialog.askopenfilename', return_value=str(path)), \
-                patch('core.connection.socket.create_connection') as connect:
-            self.app.load_security_profile()
-        connect.assert_not_called()
-        self.assertEqual(self.app.security_profile.name, 'Lab policy')
-        self.app.observed_at = '2026-12-01T00:00:00+00:00'
-        with patch.object(self.app, '_confirm_replace', return_value=False), \
-                patch('ui.filedialog.askopenfilename', return_value=str(path)):
-            self.app.load_security_profile()
-        self.assertIsNotNone(self.app.observed_at)
-
     def test_default_screen_selects_baseline_and_shows_fuzz_unselected(self):
         self.root.deiconify()
         self.root.update()
@@ -94,9 +77,32 @@ class UITests(unittest.TestCase):
         menu = self.app.root.nametowidget(self.app.tools_button.cget('menu'))
         labels = [menu.entrycget(index, 'label') for index in range(menu.index('end') + 1)
                   if menu.type(index) == 'command']
-        for removed in ('Load sample', 'Write-test simulator', 'Workbook', 'Coverage', 'New assessment'):
+        for removed in ('Load sample', 'Write-test simulator', 'Workbook', 'Coverage', 'New assessment',
+                        'Load optional read-access', 'Clear read-access', 'CIP Security evidence'):
             self.assertFalse(any(removed.lower() in label.lower() for label in labels))
         self.assertEqual(self.app.suite_button.cget('text'), 'Run')
+
+    def test_selected_negative_case_requires_confirmation_and_saves_evidence(self):
+        from test_protocol import SimulatedSocket
+
+        self.app.operator.set('Isolated lab / ticket')
+        self.app.authorized.set(True)
+        self.assertIn('FUZ-08', self.app.live_tree.get_children())
+        self.assertNotIn('FUZ-08', self.app.live_tree.selection())
+        self.app.live_tree.selection_set('FUZ-08')
+        with patch('ui.messagebox.askyesno', return_value=True) as confirm, \
+                patch('ui.threading.Thread') as thread:
+            self.app.start_selected()
+        self.assertIn('FUZ-08', confirm.call_args.args[1])
+        self.assertIn('isolated bench', confirm.call_args.args[1])
+        with patch('core.connection.socket.create_connection', return_value=SimulatedSocket()), \
+                patch('threading.Event.wait', return_value=False):
+            self.app._suite_worker(*thread.call_args.kwargs['args'])
+        self.app._poll()
+        self.assertTrue(self.app.current_report_path.is_file())
+        self.assertTrue(self.app.current_report_path.with_suffix('.evidence.json').is_file())
+        result = next(item for item in self.app.live_run['test_results'] if item['id'] == 'FUZ-08')
+        self.assertEqual(result['status'], 'observed')
 
     def test_sample_review_and_report_without_network(self):
         with patch('modules.discovery.socket.create_connection') as connect:
@@ -199,7 +205,6 @@ class UITests(unittest.TestCase):
         self.app.security_profile = SecurityProfile('Policy', '192.0.2.10', 'ref', 'network', {'CIP-01': 'deny'})
         self.app._reset('192.0.2.11', 'Lab', 'live', 'Starting', authorized=True)
         self.assertIsNone(self.app.security_profile)
-        self.assertIn('cleared', self.app.policy_text.get())
 
     def test_queued_error_is_inconclusive(self):
         self.app.events.put(('error', 'timed out'))
@@ -515,9 +520,25 @@ class UITests(unittest.TestCase):
         self.app.authorized.set(True)
         self.app.select_all_runnable()
         self.assertIn('CIP-01', self.app.live_tree.selection())
+        self.assertNotIn('ENIP-06', self.app.live_tree.selection())
         self.assertNotIn('FUZ-01', self.app.live_tree.selection())
         self.app.clear_selection()
         self.assertEqual(self.app.live_tree.selection(), ())
+
+    def test_udp_discovery_requires_explicit_selection_and_confirmation(self):
+        self.app.operator.set('Lab / ticket')
+        self.app.authorized.set(True)
+        self.app.live_tree.selection_set('ENIP-06')
+        with patch('ui.messagebox.askyesno', return_value=True) as confirm, \
+                patch.object(self.app, '_confirm_replace', return_value=True), \
+                patch('ui.threading.Thread') as thread:
+            self.app.start_selected()
+
+        self.assertIn('192.0.2.10:44818/UDP', confirm.call_args.args[1])
+        self.assertIn('one unicast request', confirm.call_args.args[1])
+        self.assertIn('ENIP-06', confirm.call_args.args[1])
+        self.assertEqual(self.app.progress_cases, {'ENIP-06'})
+        self.assertEqual(thread.call_args.kwargs['args'][-1], ('ENIP-06',))
 
     def test_progress_counts_only_selected_finished_operations(self):
         self.app._begin_progress(('CIP-01', 'FUZ-02', 'FUZ-03'))
