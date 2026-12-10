@@ -1,7 +1,9 @@
 import os
 import threading
 import time
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -14,7 +16,7 @@ from PySide6.QtWidgets import QApplication, QPushButton, QStyle, QStyleOptionCom
 
 from core.com_port_manager import COMPortManager
 from core.theme import LIGHT_THEME
-from ui.com_port_panel import COMPortPanel
+from ui.com_port_panel import COMPortPanel, _PortScanner
 from ui.main_window import MainWindow
 
 
@@ -69,6 +71,43 @@ class MetadataCacheTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "Discovery unavailable"):
                 manager.scan()
         self.assertEqual(manager._known_ports, {"COM6"})
+
+    def test_scanner_creates_profiles_on_initial_scan_and_reports_failures(self):
+        devices = [
+            {"port": "COM6", "usb_backed": True, "vid": "1234", "pid": "5678"},
+            {"port": "COM7", "usb_backed": True, "vid": "N/A", "pid": "5678"},
+        ]
+        manager = SimpleNamespace(scan=lambda: (devices, []))
+        scanner = _PortScanner(manager)
+        messages, completed = [], []
+        scanner.profile_message.connect(messages.append)
+        scanner.completed.connect(lambda result, error: completed.append((result, error)))
+        with patch("ui.com_port_panel.create_discovered_profile", side_effect=[
+            "created.json", ValueError("VID unavailable"), None, ValueError("VID unavailable")
+        ]):
+            scanner.run()
+            scanner.run()
+        self.assertEqual(completed, [((devices, []), ""), ((devices, []), "")])
+        self.assertTrue(any("created.json" in message for message in messages))
+        self.assertEqual(sum("VID unavailable" in message for message in messages), 1)
+
+    def test_scanner_creates_profiles_for_existing_and_new_devices(self):
+        devices = [{"port": "COM6", "usb_backed": True, "vid": "1234", "pid": "5678"}]
+        scanner = _PortScanner(SimpleNamespace(scan=lambda: (list(devices), [])))
+        messages = []
+        scanner.profile_message.connect(messages.append)
+        with tempfile.TemporaryDirectory() as folder, \
+             patch("core.device_profile.PROFILE_DIR", folder), \
+             patch("core.device_profile.sys.frozen", False, create=True):
+            scanner.run()
+            devices.append({"port": "COM7", "usb_backed": True, "vid": "ABCD", "pid": "0001"})
+            scanner.run()
+            scanner.run()
+            self.assertEqual(
+                sorted(path.name for path in Path(folder).glob("*.json")),
+                ["auto_1234_5678.json", "auto_ABCD_0001.json"],
+            )
+        self.assertEqual(sum("Created command-free USB profile" in message for message in messages), 2)
 
 
 class PanelResponsivenessTests(unittest.TestCase):

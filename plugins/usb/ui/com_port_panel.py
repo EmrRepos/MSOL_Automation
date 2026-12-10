@@ -13,14 +13,17 @@ from PySide6.QtWidgets import (
 )
 
 from core.com_port_manager import COMPortManager
+from core.device_profile import create_discovered_profile
 
 
 class _PortScanner(QObject):
     completed = Signal(object, str)
+    profile_message = Signal(str)
 
     def __init__(self, manager):
         super().__init__()
         self.manager = manager
+        self._profile_errors = set()
 
     def run(self):
         result = None
@@ -32,6 +35,24 @@ class _PortScanner(QObject):
                 pythoncom.CoInitialize()
                 com_initialized = True
             result = self.manager.scan()
+            profile_errors = set()
+            for device in result[0]:
+                try:
+                    path = create_discovered_profile(device, logger=self.profile_message.emit)
+                    if path:
+                        self.profile_message.emit(
+                            f"[INFO] Created command-free USB profile: {path}"
+                        )
+                except (OSError, ValueError) as ex:
+                    message = (
+                        f"[WARN] Could not create USB profile for "
+                        f"{device.get('port', 'N/A')} "
+                        f"({device.get('vid', 'N/A')}:{device.get('pid', 'N/A')}): {ex}"
+                    )
+                    profile_errors.add(message)
+                    if message not in self._profile_errors:
+                        self.profile_message.emit(message)
+            self._profile_errors = profile_errors
         except Exception as ex:
             error = f"{type(ex).__name__}: {ex}"
         finally:
@@ -64,6 +85,7 @@ class COMPortPanel(QGroupBox):
         self._announce_all = False
         self._scanner = _PortScanner(self.manager)
         self._scanner.completed.connect(self._scan_finished)
+        self._scanner.profile_message.connect(self._profile_message)
 
         layout = QVBoxLayout()
 
@@ -146,6 +168,11 @@ class COMPortPanel(QGroupBox):
             self.log_requested.emit(f"[FAIL] COM port scan error: {error}")
             return
         self._apply_scan(result, self._announce_all)
+
+    @Slot(str)
+    def _profile_message(self, message):
+        if self._accept_results:
+            self.log_requested.emit(message)
 
     def _apply_scan(self, result, announce_all):
         try:
