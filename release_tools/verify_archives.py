@@ -28,7 +28,7 @@ def main(output):
     profile_files = tuple((usb_root / "device_profiles").glob("*.json"))
     if not plugin_files or not profile_files:
         raise ValueError("USB plugin modules or device profiles were not found.")
-    usb_modules = {"plugins"} | {
+    usb_modules = {"plugins", "framework.release_info"} | {
         f"plugins.{path.stem}" for path in plugin_files if path.stem != "__init__"
     }
     usb_files = {f"device_profiles/{path.name}" for path in profile_files}
@@ -36,7 +36,7 @@ def main(output):
     check_bundle(output / "USB.exe", usb_modules, usb_files)
     check_bundle(
         output / "Ethernetip.exe",
-        {"ui", "modules.discovery", "modules.live_tests", "modules.fuzz_tests",
+        {"ui", "framework.release_info", "modules.discovery", "modules.live_tests", "modules.fuzz_tests",
          "reports.report", "reports.pdf"},
         {"_tkinter.pyd"},
     )

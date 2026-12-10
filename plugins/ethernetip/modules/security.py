@@ -33,9 +33,10 @@ SURFACES = (
                   'Run the authorized identity probe; record the network vantage point. '
                   'This is not a test of CIP object access or authorization.',
                   'Restrict industrial protocol access to approved engineering and control hosts.'),
-    AttackSurface('EIP-02', 'Discovery and asset visibility', 'UDP 44818', 'Moderate', 'Passive / manual',
-                  'Broadcast discovery can expose assets across an overbroad broadcast domain.',
-                  'Review approved packet captures, VLAN boundaries and discovery ACLs. '
+    AttackSurface('EIP-02', 'Discovery and asset visibility', 'UDP 44818', 'Moderate',
+                  'Opt-in single-target ListIdentity; passive broadcast review',
+                  'Discovery responses may expose device identity metadata to reachable peers.',
+                  'Optionally send one unicast ListIdentity request to the authorized target. '
                   'The framework does not broadcast or scan subnets.',
                   'Constrain broadcast domains and inventory approved device peers.'),
     AttackSurface('EIP-03', 'Session lifecycle', 'RegisterSession / TCP 44818', 'High', 'Implemented: one session lifecycle',
@@ -49,17 +50,19 @@ SURFACES = (
                   'Compare results with the approved access policy. Other objects/tags require device-specific coverage.',
                   'Apply least-privilege object access and engineering network restrictions.'),
     AttackSurface('EIP-05', 'Write and control authorization', 'CIP write / reset / mode services', 'Critical',
-                  'Manual policy review; active tests excluded',
+                  'Limited Identity same-value write-denial checks; process/control writes excluded',
                   'Unauthorized changes could alter process values, controller mode or availability.',
+                  'On an isolated bench, explicitly opt in to Identity attribute 1-3 same-value write-denial checks. '
+                  'These do not verify arbitrary writes or authentication bypass. '
                   'Inspect access controls, physical mode switches and change logs. '
                   'Do not validate with production writes, resets or start/stop requests.',
                   'Enforce change authorization, protected operating modes and physical safeguards.'),
     AttackSurface('EIP-06', 'CIP Security and downgrade paths', 'Secure explicit / implicit transport', 'High',
-                  'Manual configuration review',
+                  'Structured offline configuration and certificate evidence',
                   'Missing peer authentication, integrity or confidentiality may expose trusted traffic.',
-                  'Review device-supported CIP Security profiles, TLS/DTLS policy, certificate trust, '
-                  'identity mapping and whether legacy plaintext paths remain permitted. '
-                  'ListIdentity alone cannot determine these controls.',
+                  'Load operator-approved CIP Security evidence with supported profiles, legacy plaintext policy, '
+                  'peer identity mapping, certificate trust and lifecycle records. '
+                  'The framework validates evidence structure and recorded validity dates only; it performs no handshake.',
                   'Use supported CIP Security profiles, managed trust and deny unintended legacy access.'),
     AttackSurface('EIP-07', 'Implicit I/O trust', 'UDP 2222 / cyclic I/O', 'Critical', 'Passive / manual',
                   'Untrusted I/O peers or multicast reachability can threaten process integrity.',

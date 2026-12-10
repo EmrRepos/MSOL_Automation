@@ -3,7 +3,7 @@
 MSOL Automation provides two desktop frameworks for testing authorized devices:
 
 - **USB:** discover serial/COM devices, run USB validation and security
-  reviews, use a serial console, and capture or analyze USB traffic.
+  reviews, use a serial console, and analyze USB traffic captured with Wireshark.
 - **EtherNet/IP:** inspect a single authorized target, run bounded baseline or
   selected tests, and record attack-surface review evidence.
 
@@ -44,6 +44,8 @@ Run these commands from the repository root:
 Each command opens the selected application; choose and start tests in its UI.
 Starting the USB application scans for COM ports. Opening the EtherNet/IP UI
 does not itself send traffic to a target.
+In either desktop application, choose **Help > About** to see the release
+version and project attribution embedded in that build.
 
 ### USB: first run
 
@@ -59,28 +61,21 @@ does not itself send traffic to a target.
    results.
 
 The USB application also offers separate profiles, a serial console, and
-firmware USB capture. Capture requires additional tools and approval and can
-record traffic from other devices on the same hub. See the
-[USB guide](plugins/usb/README.md) for prerequisites, test limitations,
-capture setup and troubleshooting.
+offline packet analysis. Capture traffic separately using Wireshark and USBPcap;
+captures can include other devices on the same hub. See the
+[USB guide](plugins/usb/README.md) for prerequisites, test limitations and
+packet-analysis guidance.
 
 ### EtherNet/IP: first run
 
-1. Launch EtherNet/IP and select **Load sample** to explore the UI without
-   sending network traffic.
-2. For a real assessment, enter the approved target IPv4 address and operator
-   or scope reference, and attest authorization in the UI.
-3. In **Runnable tests**, select one or more applicable cases and click
-   **Run selected**, or choose **Run live suite** for the bounded baseline.
-   Fuzz tests require separate approval and confirmation.
-4. Review the results and use **Export PDF** to save them. The export dialog
-   also allows JSON.
-
-The **Excel cases (46)** tab shows the baseline workbook cases and their
-coverage. Some are only partially covered, manual, profile-dependent or
-excluded; they are not all runnable. Device applicability is not automatically
-determined. Export evidence before starting another assessment if it must be
-retained, since a new run replaces the current assessment.
+1. Launch EtherNet/IP, enter the approved target IPv4 address and operator or
+   scope reference, and confirm authorization.
+2. Optionally select **Check TCP 44818** and confirm the connection check.
+   A timeout is inconclusive; it does not prove a firewall is responsible.
+3. Select applicable tests and click **Run**. Baseline tests are preselected;
+   fuzz and live write-denial checks require separate authorization.
+4. Open the automatically saved report with **Open current report**. Select
+   **Include packet evidence in report** for a hex/ASCII appendix.
 
 See the [EtherNet/IP guide](plugins/ethernetip/README.md) for test selection,
 traffic limits, safety requirements and interpretation of results.
@@ -92,12 +87,13 @@ When launched from the repository root, default report locations are:
 | Framework | Location | Format and saving |
 | --- | --- | --- |
 | USB | `reports\usb` | Automated tests save PDF and CSV reports. The Report Center can open them. |
-| EtherNet/IP | `reports\ethernetip` | The UI export dialog defaults here; saving a PDF or JSON report is manual. |
+| EtherNet/IP | `reports\ethernetip` | Numbered PDF reports save automatically; recorded exchanges also save as sensitive `.evidence.json` files. |
 
 For source runs, USB test history is stored in `plugins\usb\usb_tests.db`,
 regardless of the launch directory. An existing root `usb_tests.db` is not
-moved or merged automatically. Report paths are relative to the directory from
-which the launcher is run. Protect history, reports, logs and captures: they
+moved or merged automatically. USB report paths are relative to the launch
+directory; EtherNet/IP reports are saved beside the source repository or executable.
+Protect history, reports, logs and captures: they
 may contain device or assessment information.
 
 Interpret results in context: **BLOCKED**, **SKIPPED**, **ERROR** and
@@ -128,6 +124,11 @@ the meaning of exit codes.
 
 On Windows x64, set up the shared Python 3.14 environment first, then run:
 
+Before building a new release, update `RELEASE_VERSION` in
+[`framework\release_info.py`](framework/release_info.py) to the intended
+version. Both executables embed that value; moving or renaming an executable
+does not change its displayed version. Existing executables are not updated.
+
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build_release.ps1
@@ -138,15 +139,15 @@ that essential modules and resources are present. It refuses to overwrite an
 existing output directory. For another build, choose a new directory:
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build_release.ps1 -OutputDirectory release-1.0.0
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build_release.ps1 -OutputDirectory release-1.2
 ```
 
 Share only the two `.exe` files, not the `_build` and `_spec` folders. Before
 publishing, test each executable on a clean Windows machine without Python,
 including report export and the approved target-device workflows. The tester
-still needs the device driver; USB capture separately requires USBPcap and
-appropriate permissions. These builds open the GUI; the EtherNet/IP CLI is not
-intended for use through the windowed executable.
+still needs the device driver; capturing with Wireshark separately requires
+USBPcap and appropriate permissions. These builds open the GUI; the EtherNet/IP
+CLI is not intended for use through the windowed executable.
 
 After verification, upload the executables to a versioned release. Generate
 SHA-256 checksums for recipients with:
@@ -157,9 +158,10 @@ Get-FileHash .\release\USB.exe, .\release\Ethernetip.exe -Algorithm SHA256
 
 The USB executable writes reports and history under
 `%LOCALAPPDATA%\USB_Pentest_Framework`. Its bundled device profiles are
-read-only resources. Automatically discovered USB VID/PID profiles are stored
-separately under `%LOCALAPPDATA%\USB_Pentest_Framework\device_profiles`.
-EtherNet/IP exports are saved manually to the destination selected in the UI.
+read-only resources, not persistent user-editable files. Automatically
+discovered USB VID/PID profiles are stored separately under
+`%LOCALAPPDATA%\USB_Pentest_Framework\device_profiles`. EtherNet/IP saves
+numbered reports beside its executable.
 
 ## Repository layout
 
@@ -171,6 +173,7 @@ MSOL_Automation/
 |-- requirements.txt         # Dependencies for both frameworks
 |-- requirements-build.txt   # Additional executable build dependency
 |-- framework/
+|   |-- release_info.py      # Shared release version and About text
 |   `-- plugin_loader/       # Discovery, lifecycle and process isolation
 |-- plugins/
 |   |-- usb/                 # USB application and tests
@@ -179,9 +182,8 @@ MSOL_Automation/
 ```
 
 The launcher discovers plugin adapters in `plugins`. The USB and EtherNet/IP
-adapters run their applications in separate processes. The other folders under
-`framework` are reserved for future shared implementations; protocol-specific
-code remains inside its plugin.
+adapters run their applications in separate processes. Protocol-specific code
+remains inside its plugin.
 
 To add a framework, create `plugins\<name>\__init__.py` and `plugin.py`.
 The latter exports a `Plugin` subclass of

@@ -1,17 +1,28 @@
 import json
+import os
 import queue
+import socket
+import sys
 import threading
 import tkinter as tk
+import webbrowser
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
+if not getattr(sys, 'frozen', False):
+    sys.path.append(str(Path(__file__).resolve().parents[2]))
+
+from framework.release_info import about_text
 from modules.discovery import Discovery, Identity, validate_target
 from modules.fuzz_tests import FUZZ_CASES, FuzzTestRunner
-from modules.live_tests import LIVE_CASES, LiveTestRunner, SelectedTestRunner, coverage_matrix
+from modules.live_tests import DEFAULT_LIVE_CASES, LiveTestRunner, SelectedTestRunner, coverage_matrix
+from modules.policy import SecurityProfile, evaluate_policy
 from modules.security import REVIEW_STATUSES, SURFACES, SecurityAssessment
+from modules.write_simulation import run_write_simulation
+from modules.write_tests import WRITE_CASES, WriteDenialRunner
 from reports.report import ReportGenerator
 
 
@@ -35,6 +46,12 @@ WORKBOOK_COVERAGE_LABELS = {
 }
 
 
+def report_output_directory() -> Path:
+    app_directory = (Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False)
+                     else Path(__file__).resolve().parents[2])
+    return app_directory / 'reports' / 'ethernetip'
+
+
 class AssessmentApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -42,6 +59,11 @@ class AssessmentApp:
         root.geometry('1180x820')
         root.minsize(820, 650)
         root.configure(bg='#eef1f3')
+        menu_bar = tk.Menu(root)
+        help_menu = tk.Menu(menu_bar, tearoff=False)
+        help_menu.add_command(label='About', command=self.show_about)
+        menu_bar.add_cascade(label='Help', menu=help_menu)
+        root.configure(menu=menu_bar)
         self.events = queue.Queue()
         self.busy = False
         self.live_run = None
@@ -50,6 +72,8 @@ class AssessmentApp:
         self.poll_id = None
         self.progress_cases: set[str] = set()
         self.finished_cases: set[str] = set()
+        self.case_progress: dict[str, int] = {}
+        self.case_status: dict[str, str] = {}
         root.protocol('WM_DELETE_WINDOW', self.close_window)
         root.bind('<Destroy>', self._on_destroy, add='+')
         self.assessment = SecurityAssessment()
@@ -59,6 +83,9 @@ class AssessmentApp:
         self.observed_at = None
         self.completed_at = None
         self.request_description = None
+        self.current_report_path: Path | None = None
+        self.current_report_number: int | None = None
+        self.report_is_current = False
         self.scope_target = None
         self.scope_operator = None
         self.scope_authorized = False
@@ -67,15 +94,25 @@ class AssessmentApp:
         self.operator = tk.StringVar()
         self.authorized = tk.BooleanVar()
         self.status = tk.StringVar(value='Ready | No network traffic sent')
-        self.scope_text = tk.StringVar(value='Unscoped manual assessment')
+        self.scope_text = tk.StringVar(value='Ready - no assessment run yet')
         self.counts = tk.StringVar()
         self.review_status = tk.StringVar(value=REVIEW_STATUSES[0])
         self.progress_text = tk.StringVar(value='No tests running')
-        self.advanced_details = tk.BooleanVar(value=False)
+        self.progress_value = tk.IntVar(value=0)
+        self.include_evidence = tk.BooleanVar(value=False)
+        self.security_profile: SecurityProfile | None = None
+        self.write_simulation_report: Path | None = None
         self._style()
         self._build()
         self._refresh_catalog()
         self.poll_id = self.root.after(100, self._poll)
+
+    def show_about(self) -> None:
+        messagebox.showinfo(
+            'About EtherNet/IP',
+            about_text('EtherNet/IP Security Assessment Workbench'),
+            parent=self.root,
+        )
 
     def _style(self) -> None:
         style = ttk.Style(self.root)
@@ -103,13 +140,10 @@ class AssessmentApp:
         shell = ttk.Frame(self.root, padding=12)
         shell.pack(fill='both', expand=True)
         ttk.Label(shell, text='EtherNet/IP', style='Title.TLabel').pack(anchor='w')
-        ttk.Label(shell, text='ICS / OT   |   Security Assessment Workbench',
-                  style='Subtitle.TLabel').pack(anchor='w', pady=(0, 5))
-        ttk.Label(shell, text='1. Enter target  >  2. Select tests  >  3. Run  >  4. Review  >  5. Export',
-                  style='Scope.TLabel').pack(anchor='w', pady=(0, 4))
-
-        scope = ttk.Frame(shell)
-        scope.pack(fill='x')
+        ttk.Label(shell, text='Enter a target, check the connection, select tests, then click Run.',
+                  style='Subtitle.TLabel').pack(anchor='w', pady=(0, 10))
+        scope = ttk.LabelFrame(shell, text='1. Target and authorization', padding=(8, 5))
+        scope.pack(fill='x', pady=(0, 5))
         scope.columnconfigure(1, weight=1)
         scope.columnconfigure(3, weight=3)
         ttk.Label(scope, text='Target IPv4').grid(row=0, column=0, sticky='w', padx=(0, 8))
@@ -118,31 +152,36 @@ class AssessmentApp:
         ttk.Label(scope, text='Operator / scope reference').grid(row=0, column=2, padx=(0, 8))
         self.operator_entry = ttk.Entry(scope, textvariable=self.operator)
         self.operator_entry.grid(row=0, column=3, sticky='ew')
-        self.auth_check = ttk.Checkbutton(shell, text='I am authorized to assess this target within an approved maintenance window.',
+        self.auth_check = ttk.Checkbutton(scope, text='Authorized scope and maintenance window confirmed',
                                           variable=self.authorized)
-        self.auth_check.pack(anchor='w', pady=5)
+        self.auth_check.grid(row=1, column=0, columnspan=4, sticky='w', pady=(5, 0))
 
         toolbar = ttk.Frame(shell)
         toolbar.pack(fill='x', pady=(0, 6))
-        self.probe_button = ttk.Button(toolbar, text='Probe identity', style='Toolbar.TButton', command=self.start_probe)
-        self.probe_button.pack(side='left')
-        self.suite_button = ttk.Button(toolbar, text='Run live suite', style='Toolbar.TButton', command=self.start_suite)
-        self.suite_button.pack(side='left', padx=(4, 0))
+        self.check_button = ttk.Button(toolbar, text='Check TCP 44818', command=self.start_connection_check)
+        self.check_button.pack(side='left', padx=(0, 6))
+        self.suite_button = ttk.Button(toolbar, text='Run', style='Primary.TButton', command=self.start_selected)
+        self.suite_button.pack(side='left')
         self.stop_button = ttk.Button(toolbar, text='Stop', style='Stop.TButton', command=self.stop_suite, state='disabled')
-        self.stop_button.pack(side='left', padx=(4, 0))
-        ttk.Separator(toolbar, orient='vertical').pack(side='left', fill='y', padx=4)
-        self.new_button = ttk.Button(toolbar, text='New assessment', style='Toolbar.TButton', command=self.new_assessment)
-        self.new_button.pack(side='left', padx=4)
-        self.sample_button = ttk.Button(toolbar, text='Load sample', style='Toolbar.TButton', command=self.load_sample)
-        self.sample_button.pack(side='left')
-        self.surface_button = ttk.Button(toolbar, text='Attack surface', style='Toolbar.TButton', command=self.show_surface)
-        self.surface_button.pack(side='left', padx=(4, 0))
-        self.export_button = ttk.Button(toolbar, text='Export PDF', style='Toolbar.TButton', command=self.export_report)
-        self.export_button.pack(side='right')
+        self.tools_button = ttk.Menubutton(toolbar, text='More tools')
+        self.tools_button.pack(side='left')
+        tools = tk.Menu(self.tools_button, tearoff=False)
+        tools.add_command(label='Quick identity check', command=self.start_probe)
+        tools.add_separator()
+        tools.add_command(label='Fuzz tests - isolated lab only', command=self.show_fuzz_selection)
+        tools.add_command(label='Live write-denial checks - isolated bench only', command=self.start_write_suite)
+        tools.add_command(label='Attack-surface reviews', command=self.show_surface)
+        tools.add_separator()
+        tools.add_command(label='Save current report again', command=self.save_current_report)
+        self.tools_button.configure(menu=tools)
+        self.open_report_button = ttk.Button(toolbar, text='Open current report', style='Toolbar.TButton',
+                                             command=self.open_current_report, state='disabled')
+        self.open_report_button.pack(side='right')
+        self.evidence_check = ttk.Checkbutton(shell, text='Include packet evidence in report',
+                                              variable=self.include_evidence)
+        self.evidence_check.pack(anchor='e')
 
-        ttk.Separator(shell).pack(fill='x', pady=(0, 5))
         ttk.Label(shell, textvariable=self.scope_text, style='Scope.TLabel', wraplength=760).pack(anchor='w')
-        ttk.Label(shell, textvariable=self.counts, style='Subtitle.TLabel').pack(anchor='w', pady=(2, 5))
         panes = ttk.Panedwindow(shell, orient='horizontal')
         panes.pack(fill='both', expand=True)
         self.live_tab = ttk.Frame(panes, padding=10)
@@ -155,57 +194,52 @@ class AssessmentApp:
         self.test_tabs.grid(row=0, column=0, sticky='nsew')
         runnable_tab = ttk.Frame(self.test_tabs)
         workbook_tab = ttk.Frame(self.test_tabs)
-        self.test_tabs.add(runnable_tab, text='Runnable tests')
+        self.test_tabs.add(runnable_tab, text='Test results')
         workbook_cases = [item for item in coverage_matrix() if item.get('source')]
-        self.test_tabs.add(workbook_tab, text=f'Excel cases ({len(workbook_cases)})')
+        self.test_tabs.add(workbook_tab, text=f'Coverage reference ({len(workbook_cases)})')
+        self.test_tabs.hide(workbook_tab)
+        self.workbook_tab = workbook_tab
         runnable_tab.columnconfigure(0, weight=1)
         runnable_tab.rowconfigure(1, weight=1)
         live_heading = ttk.Frame(runnable_tab)
         live_heading.grid(row=0, column=0, sticky='ew', pady=(0, 8))
-        ttk.Label(live_heading, text='Runnable tests', style='Scope.TLabel').pack(anchor='w')
-        ttk.Label(live_heading, text='Click the checkbox to select tests. Fuzz tests need separate approval.',
-                  style='Subtitle.TLabel').pack(anchor='w')
-        live_actions = ttk.Frame(live_heading)
-        live_actions.pack(fill='x', pady=(6, 0))
-        self.selected_button = ttk.Button(live_actions, text='Run selected', style='Primary.TButton', command=self.start_selected)
-        self.selected_button.pack(side='left')
-        self.fuzz_button = ttk.Button(live_actions, text='Run fuzz tests', style='Fuzz.TButton', command=self.start_fuzz)
-        self.fuzz_button.pack(side='left', padx=(6, 0))
-        select_actions = ttk.Frame(live_heading)
+        ttk.Label(live_heading, text='2. Select tests', style='Scope.TLabel').pack(anchor='w')
+        ttk.Label(live_heading, text='Baseline tests are selected. Fuzz tests require separate approval.',
+                  style='Subtitle.TLabel', wraplength=350).pack(anchor='w')
+        self.selection_panel = ttk.Frame(live_heading)
+        self.selection_panel.pack(fill='x')
+        select_actions = ttk.Frame(self.selection_panel)
         select_actions.pack(fill='x', pady=(4, 0))
-        self.select_all_button = ttk.Button(select_actions, text='Select all runnable', style='Toolbar.TButton',
+        self.select_all_button = ttk.Button(select_actions, text='Select baseline', style='Toolbar.TButton',
                                             command=self.select_all_runnable)
         self.select_all_button.pack(side='left')
         self.clear_button = ttk.Button(select_actions, text='Clear selection', style='Toolbar.TButton',
                                        command=self.clear_selection)
         self.clear_button.pack(side='left', padx=(4, 0))
-        self.coverage_button = ttk.Button(select_actions, text='Coverage & manual', style='Toolbar.TButton',
-                                          command=self.show_coverage)
-        self.coverage_button.pack(side='left', padx=(4, 0))
-        self.live_tree = ttk.Treeview(runnable_tab, columns=('title', 'status'), show='headings',
+        self.live_tree = ttk.Treeview(runnable_tab, columns=('title', 'progress', 'status'), show='headings',
                                       height=9, selectmode='extended')
-        self.live_tree.configure(show='tree headings')
+        self.live_tree.configure(show='tree headings', displaycolumns=('title', 'status'))
         self.live_tree.heading('#0', text='Select')
         self.live_tree.column('#0', width=48, minwidth=48, stretch=False, anchor='center')
         self.live_tree.heading('title', text='Test / coverage area')
+        self.live_tree.heading('progress', text='Run %')
         self.live_tree.heading('status', text='Execution status')
-        self.live_tree.column('title', width=160, minwidth=100)
-        self.live_tree.column('status', width=150, minwidth=140, stretch=False)
+        self.live_tree.column('title', width=165, minwidth=100)
+        self.live_tree.column('progress', width=55, minwidth=50, stretch=False, anchor='center')
+        self.live_tree.column('status', width=105, minwidth=85, stretch=False)
         self.live_tree.grid(row=1, column=0, sticky='nsew')
         live_scroll = ttk.Scrollbar(runnable_tab, command=self.live_tree.yview)
         live_scroll.grid(row=1, column=1, sticky='ns')
         self.live_tree.configure(yscrollcommand=live_scroll.set)
-        self.live_details = ScrolledText(runnable_tab, width=35, height=3, wrap='word', font=('Consolas', 10), relief='flat')
-        self.live_details.grid(row=3, column=0, columnspan=2, sticky='ew', pady=(4, 0))
-        ttk.Checkbutton(runnable_tab, text='Advanced details (raw evidence)', variable=self.advanced_details,
-                        command=self._select_live_test).grid(row=2, column=0, sticky='w', pady=(6, 0))
         self.live_tree.tag_configure('observed', foreground='#075c96')
         self.live_tree.tag_configure('inconclusive', foreground='#805000')
         self.live_tree.tag_configure('protocol_anomaly', foreground='#a62323')
         self.live_tree.tag_configure('not_run', foreground='#505d64')
+        self.live_tree.tag_configure('running', foreground='#075c73')
         self.live_tree.bind('<Button-1>', self._toggle_checkbox)
         self.live_tree.bind('<<TreeviewSelect>>', self._select_live_test)
         self._render_live()
+        self.select_all_runnable()
 
         workbook_tab.columnconfigure(0, weight=1)
         workbook_tab.rowconfigure(1, weight=1)
@@ -232,12 +266,17 @@ class AssessmentApp:
         self.workbook_tree.bind('<<TreeviewSelect>>', self._select_workbook_case)
 
         log_panel.columnconfigure(0, weight=1)
-        log_panel.rowconfigure(2, weight=1)
-        ttk.Label(log_panel, text='Live Logs', style='Scope.TLabel').grid(row=0, column=0, sticky='w', pady=(0, 8))
-        ttk.Label(log_panel, textvariable=self.progress_text, wraplength=300).grid(row=1, column=0, sticky='w', pady=(0, 6))
+        log_panel.rowconfigure(3, weight=1)
+        ttk.Label(log_panel, text='3. Progress and summary', style='Scope.TLabel').grid(
+            row=0, column=0, sticky='w', pady=(0, 4))
+        ttk.Label(log_panel, textvariable=self.progress_text, wraplength=360).grid(
+            row=1, column=0, sticky='w', pady=(0, 4))
+        self.progress_bar = ttk.Progressbar(log_panel, variable=self.progress_value, maximum=100,
+                                            mode='determinate')
+        self.progress_bar.grid(row=2, column=0, sticky='ew', pady=(0, 7))
         self.inventory = ScrolledText(log_panel, width=35, wrap='word', font=('Consolas', 10),
                                      relief='flat', padx=12, pady=12)
-        self.inventory.grid(row=2, column=0, sticky='nsew')
+        self.inventory.grid(row=3, column=0, sticky='nsew')
         self._set_text(self.inventory, 'Ready | No network traffic sent.')
 
         self.surface_window = tk.Toplevel(self.root)
@@ -295,10 +334,62 @@ class AssessmentApp:
         ttk.Label(surface_tab, text='Evidence / rationale').grid(row=3, column=0, sticky='w', pady=(8, 3))
         self.notes = ScrolledText(surface_tab, height=3, wrap='word', font=('Segoe UI', 10), relief='flat')
         self.notes.grid(row=4, column=0, columnspan=2, sticky='ew')
+        self.write_simulation_window = tk.Toplevel(self.root)
+        self.write_simulation_window.title('Write-test simulator - offline only')
+        self.write_simulation_window.geometry('900x650')
+        self.write_simulation_window.protocol('WM_DELETE_WINDOW', self.write_simulation_window.withdraw)
+        self.write_simulation_window.withdraw()
+        ttk.Label(self.write_simulation_window, text='SYNTHETIC ONLY - no device connection or live writes.',
+                  style='Scope.TLabel').pack(anchor='w', padx=12, pady=12)
+        ttk.Label(self.write_simulation_window, text='These fixed examples deliberately include defective behavior. '
+                  'They do not use the target IP, device policy, or current assessment.',
+                  wraplength=760).pack(anchor='w', padx=12)
+        simulation_actions = ttk.Frame(self.write_simulation_window)
+        simulation_actions.pack(fill='x', padx=12, pady=10)
+        ttk.Button(simulation_actions, text='Run offline simulation', command=self.run_offline_write_simulation).pack(
+            side='left')
+        self.open_simulation_button = ttk.Button(
+            simulation_actions, text='Open simulation report', state='disabled',
+            command=lambda: self._open_report(self.write_simulation_report))
+        self.open_simulation_button.pack(side='right')
+        self.write_simulation_log = ScrolledText(self.write_simulation_window, wrap='word', font=('Consolas', 10))
+        self.write_simulation_log.pack(fill='both', expand=True, padx=12, pady=(0, 12))
+        self._set_text(self.write_simulation_log, 'Ready. All simulated values exist only in memory.')
         ttk.Label(shell, textvariable=self.status, style='Subtitle.TLabel', wraplength=760).pack(anchor='w', pady=(10, 0))
-        self.controls = (self.target_entry, self.operator_entry, self.auth_check, self.probe_button,
-                         self.new_button, self.sample_button, self.export_button, self.save_button, self.suite_button,
-                         self.fuzz_button, self.selected_button, self.select_all_button, self.clear_button)
+        self.controls = (self.target_entry, self.operator_entry, self.auth_check, self.tools_button,
+                         self.check_button, self.open_report_button, self.save_button, self.suite_button,
+                         self.select_all_button, self.clear_button, self.evidence_check)
+
+    def show_write_simulation(self) -> None:
+        if not self.busy:
+            self.write_simulation_window.deiconify()
+            self.write_simulation_window.lift()
+
+    def run_offline_write_simulation(self) -> None:
+        if self.busy:
+            return
+        simulation = run_write_simulation()
+        lines = [simulation['notice'], '']
+        for result in simulation['results']:
+            lines.extend([f"{result['id']} - {result['title']}", f"Simulation result: {result['outcome']}",
+                          *result['trace'], ''])
+        self._set_text(self.write_simulation_log, '\n'.join(lines))
+        try:
+            path, number = self._next_report_path('ethernet-ip-write-simulation')
+            ReportGenerator().save_write_simulation(str(path), simulation)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('Simulation report not saved', str(exc), parent=self.write_simulation_window)
+            return
+        self.write_simulation_report = path
+        self.open_simulation_button.configure(text=f'Open simulation report (#{number})', state='normal')
+
+    def show_fuzz_selection(self) -> None:
+        self.test_tabs.select(0)
+        self.live_tree.see('FUZ-01')
+
+    def show_workbook(self) -> None:
+        self.test_tabs.add(self.workbook_tab)
+        self.test_tabs.select(self.workbook_tab)
 
     def show_surface(self) -> None:
         self.surface_window.deiconify()
@@ -343,7 +434,8 @@ class AssessmentApp:
 
     def select_all_runnable(self) -> None:
         if not self.busy:
-            self.live_tree.selection_set(self.live_tree.get_children())
+            self.live_tree.selection_set(DEFAULT_LIVE_CASES)
+            self._select_live_test()
 
     def clear_selection(self) -> None:
         if not self.busy:
@@ -351,60 +443,49 @@ class AssessmentApp:
 
     def _render_live(self) -> None:
         results = {item['id']: item for item in self.live_run['test_results']} if self.live_run else {}
+        write_view = (any(identifier.startswith('WRITE-') for identifier in self.progress_cases) or
+                      bool(self.live_run and self.live_run['suite'] == 'bounded-identity-write-denial-v1'))
+        scheduled = set()
+        if self.live_run:
+            scheduled = set(self.live_run.get('selected_cases') or results)
+            scheduled.update(self.live_run.get('supporting_cases', []))
         for item in coverage_matrix():
-            if item['coverage'] not in ('implemented_live_read_only', 'implemented_live_fuzz'):
+            if item['coverage'] not in ('implemented_live_read_only', 'implemented_live_fuzz',
+                                        'implemented_live_write_denial'):
+                continue
+            write_item = item['coverage'] == 'implemented_live_write_denial'
+            if write_item and not write_view:
+                if self.live_tree.exists(item['id']):
+                    self.live_tree.detach(item['id'])
                 continue
             result = results.get(item['id'])
-            status = result['status'] if result else 'not_run'
-            values = (f"{item['id']}  {item['area']}", STATUS_LABELS.get(status, status))
+            if result:
+                status = result['status']
+                percent = 100 if status != 'not_run' else (0 if item['id'] in scheduled else '--')
+            elif item['id'] in self.progress_cases:
+                status = self.case_status.get(item['id'], 'Pending')
+                percent = self.case_progress.get(item['id'], 0)
+            else:
+                status = 'not_run'
+                percent = '--'
+            progress_label = f'{percent}%' if isinstance(percent, int) else '--'
+            values = (f"{item['id']}  {item['area']}", progress_label,
+                      STATUS_LABELS.get(status, status))
             tag = ('inconclusive' if status in ('unsupported', 'access_denied') else
+                   'running' if status in ('Running', 'Awaiting classification') else
                    status if status in ('observed', 'inconclusive', 'protocol_anomaly') else 'not_run')
             if self.live_tree.exists(item['id']):
                 self.live_tree.item(item['id'], values=values, tags=(tag,))
             else:
                 self.live_tree.insert('', 'end', iid=item['id'], text='[ ]', values=values, tags=(tag,))
-        self._set_text(self.live_details, 'No live suite run in this assessment.' if not self.live_run else
-                       f"Suite: {self.live_run['outcome']}\nRequests: {len(self.live_run['exchanges'])} / {self.live_run['limits']['max_requests']}\n"
-                       f"Stop reason: {self.live_run['stop_reason']}\nEvidence SHA-256: {self.live_run['evidence_sha256']}")
-        if self.live_run and self.live_tree.selection():
-            self._select_live_test()
+            self.live_tree.move(item['id'], '', 'end')
+        self.live_tree.configure(displaycolumns=('title', 'progress', 'status')
+                                 if self.progress_cases or self.live_run else ('title', 'status'))
 
     def _select_live_test(self, _event=None) -> None:
         selected = self.live_tree.selection()
         for identifier in self.live_tree.get_children():
             self.live_tree.item(identifier, text='[x]' if identifier in selected else '[ ]')
-        if not selected:
-            self._set_text(self.live_details, 'Select a test to view its purpose and results.')
-            return
-        focused = self.live_tree.focus()
-        identifier = focused if focused in selected else selected[0]
-        item = next(item for item in coverage_matrix() if item['id'] == identifier)
-        detail: dict[str, object] = {'coverage': item}
-        result = None
-        if self.live_run:
-            result = next((result for result in self.live_run['test_results'] if result['id'] == identifier), None)
-            if result:
-                detail['result'] = result
-                detail['exchanges'] = [self.live_run['exchanges'][index] for index in result['exchange_indices']]
-        if self.advanced_details.get():
-            self._set_text(self.live_details, json.dumps(detail, indent=2))
-            return
-        description = 'Fuzz request (malformed or boundary CIP input)' if identifier.startswith('FUZ-') else 'Read-only EtherNet/IP / CIP request'
-        lines = [f"{identifier} - {item['area']}", f'What is sent: {description}.',
-                 f"Status: {STATUS_LABELS.get(result['status'], result['status']) if result else STATUS_LABELS['not_run']}"]
-        if result:
-            lines.append(f"Response: {result['detail']}")
-            if 'general_status' in result:
-                lines.append(f"CIP status: {result['general_status']}")
-            if 'value' in result:
-                lines.append(f"Value: {result['value']}")
-            if result.get('exchange_indices'):
-                lines.append(f"Recorded exchanges: {len(result['exchange_indices'])}")
-        else:
-            lines.append('Response: No result for this test in the current assessment.')
-        lines.append('Next: Compare evidence with device documentation and approved policy. '
-                     'An observed response is not a security pass.')
-        self._set_text(self.live_details, '\n'.join(lines))
 
     @staticmethod
     def _set_text(widget: ScrolledText, text: str) -> None:
@@ -478,25 +559,36 @@ class AssessmentApp:
 
     def _confirm_replace(self) -> bool:
         if self.live_run or self.assessment.reviews or self.identities or self.notes.get('1.0', 'end').strip():
-            choice = messagebox.askyesnocancel(
+            if self._has_unsaved_review():
+                messagebox.showwarning('Unsaved review', 'Save the current review before replacing this assessment.',
+                                       parent=self.root)
+                return False
+            if not self.report_is_current and not self.save_current_report(use_recorded_scope=True):
+                return False
+            return messagebox.askyesno(
                 'Replace assessment',
-                'The current evidence and reviews will be replaced.\n\n'
-                'Yes: export first. No: discard and continue. Cancel: keep the current assessment.',
+                'The current report is saved. Replace its evidence and reviews with a new assessment?',
                 parent=self.root,
             )
-            if choice is None:
-                return False
-            if choice:
-                return self.export_report()
         return True
 
     def _reset(self, target: str, operator: str, mode: str, outcome: str, authorized: bool = False) -> None:
+        policy_cleared = bool(self.security_profile and self.security_profile.target != target)
+        if policy_cleared:
+            self.security_profile = None
         self.assessment = SecurityAssessment()
         self.identities = []
         self.live_run = None
-        self._render_live()
+        self.report_is_current = False
+        self.current_report_path = None
+        self.current_report_number = None
+        self.open_report_button.configure(text='Open current report', state='disabled')
         self.progress_cases.clear()
         self.finished_cases.clear()
+        self.case_progress.clear()
+        self.case_status.clear()
+        self._render_live()
+        self.progress_value.set(0)
         self.progress_text.set('No tests running')
         self.scope_target, self.scope_operator = target, operator
         self.scope_authorized = authorized
@@ -527,6 +619,7 @@ class AssessmentApp:
     def load_sample(self) -> None:
         if self.busy or not self._confirm_replace():
             return
+        self.security_profile = None
         self.target.set('192.0.2.10')
         self.operator.set('SAMPLE / synthetic training dataset')
         self.authorized.set(False)
@@ -536,6 +629,7 @@ class AssessmentApp:
         self._refresh_catalog()
         self._render_inventory()
         self.status.set('SAMPLE DATA | Not evidence from a real device')
+        self.save_current_report()
 
     def _set_busy(self, busy: bool) -> None:
         self.busy = busy
@@ -543,26 +637,69 @@ class AssessmentApp:
             control.configure(state='disabled' if busy else 'normal')
         if not busy:
             self.stop_button.configure(state='disabled')
+            self.stop_button.pack_forget()
+            self.suite_button.pack(side='left', before=self.tools_button)
+            self.open_report_button.configure(
+                state='normal' if self.current_report_path is not None else 'disabled'
+            )
+        else:
+            self.suite_button.pack_forget()
+            self.stop_button.pack(side='left', padx=(0, 6), before=self.tools_button)
 
     def _begin_progress(self, case_ids: tuple[str, ...]) -> None:
         self.progress_cases = set(case_ids)
         self.finished_cases.clear()
-        self.progress_text.set(f'0 / {len(self.progress_cases)} selected tests finished | Preparing')
+        self.case_progress = {identifier: 0 for identifier in self.progress_cases}
+        self.case_status = {identifier: 'Pending' for identifier in self.progress_cases}
+        self.progress_value.set(0)
+        self._set_progress_summary('Preparing')
+        self._render_live()
 
     def _record_progress(self, message: str) -> None:
         identifier, separator, detail = message.partition(': ')
         if not separator or identifier not in self.progress_cases:
             return
         if detail.startswith('starting '):
+            self.case_progress[identifier] = 50
+            self.case_status[identifier] = 'Running'
             current = f'Running {identifier}'
-        elif detail.startswith('request finished;') or any(
-            detail.startswith(status + ' - ') for status in ('observed', 'inconclusive', 'protocol_anomaly')
-        ):
-            self.finished_cases.add(identifier)
-            current = f'Finished {identifier}'
+        elif detail.startswith('request finished;'):
+            self.case_progress[identifier] = 90
+            self.case_status[identifier] = 'Awaiting classification'
+            current = f'Classifying {identifier}'
+        elif ' - ' in detail:
+            status = detail.partition(' - ')[0]
+            if status not in STATUS_LABELS:
+                return
+            self.case_status[identifier] = status
+            if status != 'not_run':
+                self.case_progress[identifier] = 100
+                self.finished_cases.add(identifier)
+            current = f'{identifier}: {status.replace("_", " ")}'
         else:
             return
-        self.progress_text.set(f'{len(self.finished_cases)} / {len(self.progress_cases)} selected tests finished | {current}')
+        self._update_live_row_progress(identifier)
+        self._set_progress_summary(current)
+
+    def _set_progress_summary(self, current: str) -> None:
+        total = len(self.progress_cases)
+        finished = len(self.finished_cases)
+        percent = int(finished * 100 / total) if total else 0
+        self.progress_value.set(percent)
+        self.progress_text.set(f'{percent}% | {finished} / {total} selected tests finished | {current}')
+
+    def _update_live_row_progress(self, identifier: str) -> None:
+        if not self.live_tree.exists(identifier):
+            return
+        values = list(self.live_tree.item(identifier, 'values'))
+        if len(values) != 3:
+            return
+        values[1] = f"{self.case_progress.get(identifier, 0)}%"
+        status = self.case_status.get(identifier, 'Pending')
+        values[2] = STATUS_LABELS.get(status, status)
+        tag = 'running' if status in ('Running', 'Awaiting classification') else (
+            'not_run' if status == 'not_run' else status)
+        self.live_tree.item(identifier, values=values, tags=(tag,))
 
     def start_selected(self) -> None:
         if self.busy:
@@ -587,6 +724,41 @@ class AssessmentApp:
         else:
             self.start_fuzz(selected)
 
+    def start_connection_check(self) -> None:
+        if self.busy:
+            return
+        try:
+            target, _ = self._read_scope()
+            if not self.authorized.get():
+                raise ValueError('Authorization is required before checking the connection.')
+        except ValueError as exc:
+            messagebox.showerror('Connection check blocked', str(exc), parent=self.root)
+            return
+        if not messagebox.askyesno(
+            'Confirm connection check',
+            f'Open one TCP connection to {target}:44818? This sends network traffic and can affect '
+            'fragile devices. Confirm authorization and approved maintenance conditions.',
+            parent=self.root,
+        ):
+            return
+        self.cancel_run = threading.Event()
+        self._set_busy(True)
+        self.status.set(f'Checking TCP {target}:44818...')
+        threading.Thread(target=self._connection_check_worker, args=(target,), daemon=True).start()
+
+    def _connection_check_worker(self, target: str) -> None:
+        try:
+            with socket.create_connection((target, 44818), timeout=3.0):
+                result = f'TCP {target}:44818 open | Connection succeeded; EtherNet/IP is not verified.'
+        except ConnectionRefusedError:
+            result = f'TCP {target}:44818 refused | The endpoint actively refused the connection.'
+        except TimeoutError:
+            result = (f'TCP {target}:44818 timed out | Inconclusive. For a direct connection, check the cable, '
+                      'adapter IPv4 address/subnet, device IP and power. Firewall filtering is also possible.')
+        except OSError as exc:
+            result = f'TCP {target}:44818 connection error | {exc}'
+        self.events.put(('connection_check', result))
+
     def start_suite(self, case_ids: tuple[str, ...] | None = None) -> None:
         if self.busy:
             return
@@ -597,19 +769,30 @@ class AssessmentApp:
         except ValueError as exc:
             messagebox.showerror('Live tests blocked', str(exc), parent=self.root)
             return
+        selected_ids = case_ids or DEFAULT_LIVE_CASES
+        transports = (['TCP'] if any(identifier != 'ENIP-06' for identifier in selected_ids) else [])
+        if 'ENIP-06' in selected_ids:
+            transports.append('UDP')
+        transport_label = ' and '.join(transports)
+        request_limit = 13 if len(transports) == 2 else 1 if transports == ['UDP'] else 12
+        session_label = 'one session' if 'TCP' in transports else 'no session'
         description = (f'Run selected tests {", ".join(case_ids)}' if case_ids else 'Run the bounded baseline')
-        limits = 'Up to 12 requests, one session, Identity attributes 1-7; no writes. '
+        limits = (f'Up to {request_limit} request{"s" if request_limit != 1 else ""}, '
+                  f'{session_label}; no writes. ')
         if not messagebox.askyesno('Confirm live device tests',
-                                  f'{description} against {target}:44818/TCP?\n\n'
+                                  f'{description} against {target}:44818/{transport_label}?\n\n'
                                   f'{limits}'
+                                  'UDP ListIdentity, if selected, sends one unicast request to this target only. '
                                   'Read-only traffic can still disrupt fragile devices. Confirm approved '
                                   'maintenance conditions and recovery arrangements. Current evidence is replaced.', parent=self.root):
             return
         if not self._confirm_replace():
             return
         self._reset(target, operator, 'live', f'{"Selected tests" if case_ids else "Live suite"} in progress.', authorized=True)
-        self.request_description = 'Bounded Identity/CIP baseline'
-        self._begin_progress(case_ids if case_ids else tuple(identifier for identifier, _ in LIVE_CASES))
+        self.request_description = ('Single-target UDP ListIdentity' if selected_ids == ('ENIP-06',) else
+                                    'Bounded Identity/CIP baseline with UDP ListIdentity' if 'ENIP-06' in selected_ids else
+                                    'Bounded Identity/CIP baseline')
+        self._begin_progress(selected_ids)
         self.cancel_run = threading.Event()
         self.observed_at = datetime.now(timezone.utc).isoformat()
         self._set_busy(True)
@@ -633,7 +816,8 @@ class AssessmentApp:
             f'Send {"fuzz cases " + ", ".join(case_ids) if case_ids else "malformed and boundary CIP requests"} '
             f'to {target}:44818/TCP?\n\n'
             'Fuzzing can crash a device or affect the physical process. Confirm this exact test is authorized, '
-            'the maintenance window and recovery plan are in place, and the target is safe to test. '
+            'the maintenance window and recovery plan are in place, and the target is on an isolated bench. '
+            'Encapsulation and session-negative cases require explicit selection. '
             'Up to 30 requests including session setup and cleanup, '
             'at least 1 second apart; no retries. Current evidence is replaced.',
             parent=self.root,
@@ -652,6 +836,41 @@ class AssessmentApp:
         threading.Thread(target=self._suite_worker, args=(target, operator, self.cancel_run, True, case_ids),
                          daemon=True).start()
 
+    def start_write_suite(self) -> None:
+        if self.busy:
+            return
+        try:
+            target, operator = self._read_scope()
+            if not self.authorized.get():
+                raise ValueError('Authorization is required before live write-denial testing.')
+        except ValueError as exc:
+            messagebox.showerror('Live write checks blocked', str(exc), parent=self.root)
+            return
+        if not messagebox.askyesno(
+            'Authorize live writes on an isolated bench',
+            f'Send live Set_Attribute_Single requests to {target}:44818/TCP?\n\n'
+            'Confirm this is an isolated development unit, not connected to a process, machinery, '
+            'process outputs, or production networks, and these exact write checks are authorized.\n\n'
+            'Only Vendor ID, Device Type, and Product Code are tested, using the original value just read. '
+            'Even same-value writes can have side effects. Up to 11 requests, one session, no retries. '
+            'Unexpected acceptance or a changed read-back stops further checks. '
+            'No resets, process writes, or automatic corrective writes are attempted.',
+            parent=self.root,
+        ):
+            return
+        if not self._confirm_replace():
+            return
+        self._reset(target, operator, 'live', 'Live write-denial checks in progress.', authorized=True)
+        self.request_description = 'Bounded same-value Identity write-denial checks'
+        self._begin_progress(tuple(identifier for identifier, _, _ in WRITE_CASES))
+        self.cancel_run = threading.Event()
+        self.observed_at = datetime.now(timezone.utc).isoformat()
+        self._set_busy(True)
+        self.stop_button.configure(state='normal')
+        self.status.set('Live write-denial suite running | Isolated bench only; no retries')
+        threading.Thread(target=self._suite_worker, args=(target, operator, self.cancel_run),
+                         kwargs={'writes': True}, daemon=True).start()
+
     def start_mixed(self, case_ids: tuple[str, ...]) -> None:
         if self.busy:
             return
@@ -662,18 +881,26 @@ class AssessmentApp:
         except ValueError as exc:
             messagebox.showerror('Live tests blocked', str(exc), parent=self.root)
             return
+        transports = (['TCP'] if any(identifier != 'ENIP-06' for identifier in case_ids) else [])
+        if 'ENIP-06' in case_ids:
+            transports.append('UDP')
+        transport_label = ' and '.join(transports)
+        request_limit = 43 if 'ENIP-06' in case_ids else 42
         if not messagebox.askyesno(
             'Confirm selected tests',
-            f'Run {", ".join(case_ids)} against {target}:44818/TCP?\n\n'
+            f'Run {", ".join(case_ids)} against {target}:44818/{transport_label}?\n\n'
             'The read-only phase runs first, followed by fuzzing only if it completes. '
-            'Up to 42 requests and two sessions; no retries. Current evidence is replaced.',
+            f'Up to {request_limit} requests and two sessions; no retries. '
+            'UDP discovery, if selected, sends one unicast request to this target only. '
+            'Current evidence is replaced.',
             parent=self.root,
         ):
             return
         if not messagebox.askyesno(
             'Confirm active fuzz testing',
             'The selection includes fuzz tests. Fuzzing can crash a device or affect the physical process. '
-            'Confirm the selected fuzz tests are authorized and the maintenance window and recovery plan are in place.',
+            'Confirm the selected fuzz tests are authorized, the target is on an isolated bench, '
+            'and the maintenance window and recovery plan are in place.',
             parent=self.root,
         ):
             return
@@ -711,10 +938,13 @@ class AssessmentApp:
 
     def _suite_worker(self, target: str, operator: str, cancel: threading.Event,
                       fuzz: bool = False, case_ids: tuple[str, ...] | None = None,
-                      mixed: bool = False) -> None:
+                      mixed: bool = False, writes: bool = False) -> None:
         try:
             progress = lambda message: self.events.put(('progress', message))
-            if mixed:
+            if writes:
+                run = WriteDenialRunner().run(target, operator, True, cancel, write_authorized=True,
+                                              isolated_lab=True, progress=progress)
+            elif mixed:
                 if case_ids is None:
                     raise ValueError('Mixed runs require selected test IDs.')
                 run = SelectedTestRunner().run(target, operator, True, case_ids, cancel,
@@ -787,6 +1017,14 @@ class AssessmentApp:
             if kind == 'operation_stopped':
                 self.completed_at = result
                 continue
+            if kind == 'connection_check':
+                self._set_busy(False)
+                self.status.set(result)
+                self._append_log(result)
+                if self.closing:
+                    self.root.destroy()
+                    return
+                continue
             self._set_busy(False)
             if kind == 'suite':
                 self.live_run = result
@@ -794,8 +1032,10 @@ class AssessmentApp:
                 self.observed_at = result['started_at_utc']
                 self.completed_at = result['completed_at_utc']
                 self.outcome = f"Live suite {result['outcome']} | {result['stop_reason'] or 'Review per-test results; no automatic vulnerability verdict.'}"
-                self.progress_text.set(f"{len(self.finished_cases)} / {len(self.progress_cases)} selected tests finished | "
-                                       f"Run {result['outcome']}")
+                current = f"Run {result['outcome']}"
+                if result['outcome'] == 'incomplete' and not result['exchanges']:
+                    current = f"No requests sent | {result['stop_reason']}"
+                self._set_progress_summary(current)
                 self._render_live()
             elif kind == 'success':
                 self.identities = result
@@ -809,6 +1049,9 @@ class AssessmentApp:
             self.status.set(self.outcome)
             self._refresh_catalog()
             self._render_inventory()
+            if kind in ('suite', 'success', 'suite_error', 'error') and self.scope_target is not None:
+                self.report_is_current = False
+                self.save_current_report()
             if self.closing:
                 self.root.destroy()
                 return
@@ -827,6 +1070,16 @@ class AssessmentApp:
             lines.extend([observation['classification'], observation['summary'], observation['limits'], ''])
         if not self.identities:
             lines.append('No identity evidence. This does not establish that the target is secure.')
+        if self.scope_target is None:
+            lines.append('\nSecurity policy: Not assessed - assessment scope is not recorded.')
+        elif not self.security_profile:
+            lines.append('\nSecurity policy: Not assessed - no approved policy supplied.')
+        else:
+            policy = evaluate_policy(self.scope_target, self.mode, self.live_run, self.security_profile)
+            lines.append(f"\nRead-access policy deviations: {policy['policy_violation_count']}")
+            for check in policy['checks']:
+                if check['expected_access'] != 'unspecified':
+                    lines.append(f"{check['test_id']}: {check['status']} - {check['detail']}")
         self._append_log('\n'.join(lines))
 
     def save_review(self) -> None:
@@ -842,7 +1095,9 @@ class AssessmentApp:
             messagebox.showerror('Review not saved', str(exc), parent=self.root)
             return
         self._refresh_catalog()
+        self.report_is_current = False
         self.status.set(f'{self.selected} review saved | Operator-supplied decision')
+        self.save_current_report()
 
     def build_report(self) -> dict:
         self._ensure_scope()
@@ -850,38 +1105,102 @@ class AssessmentApp:
         return ReportGenerator().build(target, operator, self.scope_authorized,
                                        self.mode, self.outcome, self.identities, self.assessment, self.observed_at,
                                        live_run=self.live_run, completed_at=self.completed_at,
-                                       request_description=self.request_description)
+                                       request_description=self.request_description, profile=self.security_profile)
+
+    def _next_report_path(self, name: str | None = None) -> tuple[Path, int]:
+        directory = report_output_directory()
+        directory.mkdir(parents=True, exist_ok=True)
+        name = name or f'ethernet-ip-{self.mode}-{self.scope_target}'
+        number = 1
+        while True:
+            suffix = '' if number == 1 else f'_{number}'
+            path = directory / f'{name}{suffix}.pdf'
+            if not path.exists():
+                return path, number
+            number += 1
+
+    def save_current_report(self, *, use_recorded_scope: bool = False) -> bool:
+        if self.busy:
+            return False
+        if self._has_unsaved_review():
+            messagebox.showwarning('Unsaved review', 'Save the current review before generating the report.',
+                                   parent=self.root)
+            return False
+        try:
+            if use_recorded_scope and self.scope_target is not None and self.scope_operator is not None:
+                report = ReportGenerator().build(
+                    self.scope_target, self.scope_operator, self.scope_authorized,
+                    self.mode, self.outcome, self.identities, self.assessment, self.observed_at,
+                    live_run=self.live_run, completed_at=self.completed_at,
+                    request_description=self.request_description, profile=self.security_profile)
+            else:
+                report = self.build_report()
+        except ValueError as exc:
+            messagebox.showerror('Report not saved', str(exc), parent=self.root)
+            return False
+        try:
+            path, number = self._next_report_path()
+            ReportGenerator().save(str(path), report, include_packet_evidence=self.include_evidence.get())
+            run = report['live_test_run']
+            if run and run['exchanges']:
+                evidence_path = path.with_suffix('.evidence.json')
+                with evidence_path.open('x', encoding='utf-8', newline='') as stream:
+                    stream.write(json.dumps(run['exchanges'], sort_keys=True))
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('Report save failed', str(exc), parent=self.root)
+            return False
+        self.current_report_path = path
+        self.current_report_number = number
+        self.report_is_current = True
+        self.open_report_button.configure(text=f'Open current report (#{number})', state='normal')
+        self.status.set(f'Report #{number} saved | {path}')
+        return True
 
     def export_report(self) -> bool:
         if self.busy:
             return False
         if self._has_unsaved_review():
-            messagebox.showwarning('Unsaved review', 'Save the current review before exporting.', parent=self.root)
+            messagebox.showwarning('Unsaved review', 'Save the current review before exporting the report.',
+                                   parent=self.root)
             return False
         try:
             report = self.build_report()
-        except ValueError as exc:
-            messagebox.showerror('Export blocked', str(exc), parent=self.root)
+            directory = Path.cwd() / 'reports' / 'ethernetip'
+            directory.mkdir(parents=True, exist_ok=True)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('Report not saved', str(exc), parent=self.root)
             return False
-        report_directory = Path('reports', 'ethernetip').resolve()
+        path = filedialog.asksaveasfilename(
+            parent=self.root, initialdir=str(directory), defaultextension='.pdf',
+            filetypes=[('PDF report', '*.pdf'), ('JSON report', '*.json')])
+        if not path:
+            return False
         try:
-            report_directory.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            messagebox.showerror('Export failed', f'Cannot create report directory: {exc}', parent=self.root)
+            ReportGenerator().save(path, report, include_packet_evidence=self.include_evidence.get())
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('Export failed', str(exc), parent=self.root)
             return False
-        path = filedialog.asksaveasfilename(parent=self.root, defaultextension='.pdf',
-                                          filetypes=[('PDF report', '*.pdf'), ('JSON report', '*.json')],
-                                          initialdir=str(report_directory),
-                                          initialfile=f'ethernet-ip-{self.mode}-{self.scope_target}.pdf')
-        if path:
-            try:
-                ReportGenerator().save(path, report)
-            except (OSError, ValueError) as exc:
-                messagebox.showerror('Export failed', str(exc), parent=self.root)
-                return False
-            self.status.set(f'Report exported | {path}')
-            return True
-        return False
+        self.status.set(f'Report exported | {path}')
+        return True
+
+    def open_current_report(self) -> bool:
+        return self._open_report(self.current_report_path)
+
+    def _open_report(self, path: Path | None) -> bool:
+        if path is None or not path.is_file():
+            messagebox.showinfo('No current report', 'Generate a report by completing an assessment first.',
+                                parent=self.root)
+            return False
+        try:
+            opener = getattr(os, 'startfile', None)
+            if opener is not None:
+                opener(str(path))
+            elif not webbrowser.open(path.as_uri()):
+                raise OSError('No application is available to open the PDF report.')
+        except OSError as exc:
+            messagebox.showerror('Could not open report', str(exc), parent=self.root)
+            return False
+        return True
 
 
 def launch() -> None:

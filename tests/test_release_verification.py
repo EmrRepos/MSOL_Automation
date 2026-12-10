@@ -38,6 +38,13 @@ class ReleaseVerificationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "file device_profiles/generic_serial.json"):
             self.check({"plugins", "plugins.descriptor_test"}, set())
 
+    def test_both_bundles_require_release_information(self):
+        with patch.object(self.verifier, "check_bundle") as check:
+            self.verifier.main(Path("release"))
+        self.assertEqual(check.call_count, 2)
+        for call in check.call_args_list:
+            self.assertIn("framework.release_info", call.args[1])
+
 
 if __name__ == "__main__":
     unittest.main()

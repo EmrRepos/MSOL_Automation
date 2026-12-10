@@ -28,44 +28,29 @@ launcher also forwards these CLI arguments, for example
 `.\.venv\Scripts\python.exe launcher.py ethernetip coverage`.
 
 The native desktop window opens directly; there is no web server or browser URL.
-**Load sample** uses a synthetic controller at the documentation address `192.0.2.10`
-and sends no traffic. Sample evidence remains explicitly labeled in exported reports.
-The **Export PDF** or **Export JSON** dialog defaults to `reports/ethernetip`
-under the current working directory; another destination may be selected.
-Export is manual. CLI reports are saved only when `--output` is supplied; use
-a `.pdf` or `.json` path, such as `reports\ethernetip\assessment.json`.
+Enter one authorized IPv4 target and operator/scope reference, and confirm authorization.
+**Check TCP 44818** performs a separately confirmed connection check without application
+data. A timeout is inconclusive, including on a direct Ethernet connection.
 
-For a real assessment, enter one literal unicast IPv4 address and an operator/scope
-reference. Start a manual assessment, confirm a single identity probe, or select
-**Run live suite** after attesting authorization. The main screen shows **Runnable tests**
-on the left and **Live Logs** on the right, including the number of selected test operations
-finished and the current operation. Finished does not mean passed. Select a test to view a
-plain-language description and result; enable **Advanced details (raw evidence)** to
-inspect packet evidence. An **Observed** result is not a security verdict.
+The read-only baseline is preselected. Use the checkboxes, **Select baseline**, or
+**Clear selection**, then click **Run**. Fuzz cases require separate approval; live
+write-denial checks are a separate action under **More tools**. CIP and fuzz cases
+perform session registration and cleanup as needed. Progress shows selected operations
+finished, not a security verdict. Device applicability is not detected automatically.
 
-To run one or more executable tests, click their checkboxes, or use **Ctrl+click** and
-**Shift+click** on the test rows. **Select all runnable** includes the fuzz cases;
-**Clear selection** deselects them. Click **Run selected** and confirm the target and
-tests. Fuzzing always requires separate approval. CIP and fuzz cases also perform the
-necessary session registration and cleanup; session-related cases perform those supporting
-operations as needed. The **Excel cases (46)** tab lists the workbook cases and their coverage.
-Select a case to see its limitations and any related runnable test IDs. A partial mapping
-is not a complete implementation of the workbook case; select the related IDs in the
-**Runnable tests** tab to run those operations. Manual, profile-dependent and excluded
-cases cannot be run. Open **Coverage & manual** to inspect non-executable coverage,
-manual-review and excluded rows; they cannot be selected for execution. Device applicability
-is not detected automatically. Click **Attack surface**
-next to **Load sample** to open the review window, select an area, record a decision and
-supporting evidence, and save the review before exporting. Closing the review window retains
-unsaved edits in memory; save them before export. Changing the scope requires a new assessment;
-existing evidence cannot be relabeled with another target. When replacing existing evidence,
-choose **Yes** to export it first, **No** to discard it, or **Cancel** to keep it. A cancelled
-or failed export leaves the assessment in place. Save unsaved reviews before exporting; if
-the scope was changed, restore it before exporting the previous assessment.
+The GUI saves numbered PDFs automatically in `reports\ethernetip` beside the repository
+or executable. Use **Open current report** to view the latest report. Recorded exchanges
+are saved in a matching sensitive `.evidence.json` file. Select **Include packet evidence
+in report** for a hex/ASCII appendix, or enable it after the run and use **More tools >
+Save current report again**. CLI reports are saved only with `--output` as PDF or JSON.
+Optional read-access rules compare existing evidence with an approved target-bound policy;
+they are not needed to run tests.
 
-Each selected run replaces the previous assessment, just like a full suite. Export the
-result before starting another run if it must be retained. Reports identify all selected
-cases; other cases are marked `not_run`, except for session setup and cleanup when needed.
+Use **More tools > Attack-surface reviews** to record supported operator decisions.
+Save unsaved notes before replacing an assessment. Existing evidence cannot be relabeled
+with another target; the application saves pending evidence before replacement.
+Each selected run replaces the previous in-memory assessment. Reports identify selected
+cases and required session setup and cleanup.
 Fuzz cases require a separate fuzzing confirmation. If the selection mixes baseline and
 fuzz cases, the baseline runs first and fuzzing runs in a separate session after at least
 one second. Cancellation, baseline failure, or failed baseline cleanup prevents the fuzz
@@ -74,12 +59,9 @@ phase retains its own pacing and work budget.
 
 ### Bounded fuzz tests
 
-Fuzzing is separate from the existing read-only live suite. In **Runnable tests**,
-click **Run fuzz tests** after entering the target and operator reference and checking
-the authorization box. Confirm the additional warning only when fuzzing that specific
-target is approved. Wait for the run to finish, inspect the `FUZ-01` through `FUZ-04`
-rows, and click **Export PDF** or **Export JSON**. Starting either suite replaces the current evidence and
-reviews, so export the previous assessment first.
+Fuzzing is separate from the read-only baseline. Select the desired `FUZ-01` through
+`FUZ-04` rows, click **Run**, and accept the additional warning only when fuzzing that
+specific target is approved. The report saves automatically.
 
 The four fixed cases probe class, instance and attribute boundaries and a mismatched CIP
 path length using GetAttributeSingle. Their responses are observations, not automatic
@@ -103,7 +85,7 @@ authorization flag blocks the fuzz command.
 	an operations contact, backups and a recovery/stop plan before sending traffic.
 - Read-only does not mean risk-free. Fragile controllers and protocol stacks can be
 	affected even by valid requests. Prefer a representative isolated lab first.
-- **Probe identity** still sends just one ListIdentity request. **Run live suite** opens
+- **Quick identity check** sends just one ListIdentity request. The baseline opens
 	one TCP connection to `44818`, sends at most 12 requests and registers at most one
 	session. The seven allowed CIP reads target Identity class `0x01`, instance `1`,
 	attributes `1-7`, using GetAttributeSingle (`0x0E`). No arbitrary service executor exists.
@@ -122,8 +104,10 @@ authorization flag blocks the fuzz command.
 	It currently sends four fuzz cases. It stops after a timeout, transport failure,
 	encapsulation rejection or malformed response. Cleanup may take an additional pacing
 	interval and request timeout. A completed run does not establish device health.
-- Write/reset/mode services, implicit I/O generation, ForwardOpen, flooding, credential
-	attacks and broader fuzzing are not implemented or exposed in the UI or CLI.
+- A separately approved isolated-bench write-denial suite can send the original values
+	of Identity attributes 1-3 back to the device. Even same-value writes can have side
+	effects. Arbitrary/process writes, resets, mode changes, implicit I/O, ForwardOpen,
+	flooding, credential attacks and broader fuzzing are not implemented.
 - Authorization is an operator attestation, not a technical authorization enforcement
 	system. Network controls and organizational approvals remain essential.
 
@@ -181,7 +165,7 @@ implemented read-only or partial fuzz coverage, profile-dependent checks, manual
 or explicit exclusions. The two Identity-related enumeration cases are only partially covered:
 the live suite reads Identity attributes 1-7 and does not establish whether that
 exposure is authorized. Only the four explicitly listed fuzz cases are executable;
-writes, flooding, and other excluded cases are not enabled by appearing in the catalog.
+arbitrary writes, flooding, and other excluded cases are not enabled by appearing in the catalog.
 
 Authorized single-target request, using a documentation address as a placeholder:
 
@@ -199,7 +183,7 @@ To run selected cases instead, repeat the `--case` option, for example
 `--case CIP-03 --case CIP-04` with `test`, or `--case FUZ-01 --case FUZ-02` with
 `fuzz`. To mix baseline and fuzz cases, use the `selected` command with repeated
 `--case` options and both `--authorized` and `--fuzz-authorized`. Reports include the
-selection in reproduction arguments. Replace these examples with the cases and target
+selection in JSON reproduction arguments. Replace these examples with the cases and target
 approved for your assessment.
 
 Replace the placeholder only with an explicitly approved target. There are no live
@@ -246,23 +230,17 @@ deletion. Check device logs or vendor instrumentation for that assertion.
 
 ## Evidence and Reports
 
-PDF exports include the scoped target, operator reference, authorization attestation,
-live/sample/manual mode, UTC start and completion times, outcome, device identity details,
-informational observations, all review decisions, spreadsheet coverage, abbreviations,
-limitations and reference links. Times are unavailable when no timed live operation was
-recorded; a completion time includes session cleanup. **Export PDF** opens a save dialog;
-the CLI `--output` argument must end in `.pdf`. CLI standard output remains JSON for
-compatibility with existing scripts. Characters unsupported by the PDF's font are
-shown as Unicode escapes so their values are not lost.
-Live-suite reports additionally contain exact bounded request/response hex, partial
-response bytes on receive failures, UTC timestamps, timings, CIP general/additional
-status, decoded values, per-test exchange indices, consistency observations and the
-coverage matrix. An SHA-256 digest covers the sorted-key JSON serialization of the
+PDF reports include the scoped target, operator, timing, outcome, selected results,
+device identity and relevant review decisions. The optional packet appendix displays
+recorded requests and responses in hex and printable ASCII. The GUI also saves exact
+exchanges in a separate JSON evidence file. CLI `--output` supports `.pdf` and `.json`;
+standard output remains JSON. Characters unsupported by the PDF font are shown as
+Unicode escapes. An SHA-256 digest covers the sorted-key JSON serialization of the
 exchange list; it is not an authenticity signature.
 
 `developer_review_candidates` separates observed protocol anomalies from confirmed
 security findings. Entries include the expected structural behavior, actual result,
-evidence indices and suggested verification. Reports provide CLI reproduction arguments,
+evidence indices and suggested verification. JSON reports provide CLI reproduction arguments,
 but sender contexts and session handles will naturally change on another run.
 Before submitting a device bug, attach the exact hardware/firmware, expected vendor
 behavior, source network, logs, reproducibility and any demonstrated operational impact.

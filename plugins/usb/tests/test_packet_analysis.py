@@ -391,7 +391,6 @@ class AnalysisUITests(unittest.TestCase):
             os.chdir(self.root)
             dialog = Mock()
             dialog.worker = None
-            dialog.capture_busy.return_value = False
             dialog.source_box.text.return_value = str(self.source)
             with patch("ui.packet_analysis_dialog.QFileDialog.getSaveFileName",
                        return_value=("", "")) as save:
@@ -411,7 +410,6 @@ class AnalysisUITests(unittest.TestCase):
     def test_dialog_reports_default_directory_creation_failure(self):
         dialog = Mock()
         dialog.worker = None
-        dialog.capture_busy.return_value = False
         dialog.source_box.text.return_value = str(self.source)
         with patch("ui.packet_analysis_dialog.REPORT_DIR") as directory, \
              patch("ui.packet_analysis_dialog.QFileDialog.getSaveFileName") as save:
@@ -421,25 +419,26 @@ class AnalysisUITests(unittest.TestCase):
         self.assertIn("denied", dialog.analysis_error.call_args.args[0])
         save.assert_not_called()
 
-    def test_active_capture_is_blocked_and_original_cannot_be_overwritten(self):
-        dialog = PacketAnalysisDialog(capture_busy=lambda: True)
-        with patch("ui.packet_analysis_dialog.QMessageBox.warning") as warning:
-            dialog.start_analysis()
-        warning.assert_called_once()
-        self.assertIsNone(dialog.worker)
-        dialog = PacketAnalysisDialog(capture_path=str(self.root / "capture.pdf"))
-        Path(dialog.source_box.text()).write_bytes(header() + record())
+    def test_source_capture_cannot_be_overwritten_by_report(self):
+        source = self.root / "capture.pdf"
+        source.write_bytes(header() + record())
+        dialog = PacketAnalysisDialog(capture_path=str(source))
+        self.addCleanup(self.cleanup_window, dialog)
         with (
             patch("ui.packet_analysis_dialog.QFileDialog.getSaveFileName",
                   return_value=(dialog.source_box.text(), "")),
-            patch("ui.packet_analysis_dialog.QMessageBox.warning") as warning,
+            patch.object(dialog, "analysis_error") as analysis_error,
         ):
             dialog.start_analysis()
-        warning.assert_called_once()
+        analysis_error.assert_called_once_with(
+            "Report destinations must not overwrite the source capture."
+        )
+        self.assertEqual(source.read_bytes(), header() + record())
         self.assertIsNone(dialog.worker)
 
     def test_overwrite_requires_confirmation_for_either_report(self):
         dialog = PacketAnalysisDialog(capture_path=str(self.source))
+        self.addCleanup(self.cleanup_window, dialog)
         report = self.root / "existing.pdf"
         report.with_suffix(".csv").write_text("keep", encoding="utf-8")
         with (
