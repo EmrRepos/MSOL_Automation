@@ -158,7 +158,9 @@ Get-FileHash .\release\USB.exe, .\release\Ethernetip.exe -Algorithm SHA256
 
 The USB executable writes reports and history under
 `%LOCALAPPDATA%\USB_Pentest_Framework`. Its bundled device profiles are
-read-only resources, not persistent user-editable files. EtherNet/IP saves
+read-only resources, not persistent user-editable files. Automatically
+discovered USB VID/PID profiles are stored separately under
+`%LOCALAPPDATA%\USB_Pentest_Framework\device_profiles`. EtherNet/IP saves
 numbered reports beside its executable.
 
 ## Repository layout

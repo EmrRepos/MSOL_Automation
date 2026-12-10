@@ -6,18 +6,27 @@ device: the serial port settings plus an ordered list of command/response
 exchanges. This keeps device-specific protocol knowledge out of the test
 plugins so the same plugin works for any device.
 
-Profiles live in the `device_profiles/` directory. A profile matches a device
-by VID/PID (wildcards allowed); a profile marked `"default": true` is used
-when nothing else matches.
+Profiles match devices by VID/PID (wildcards allowed); a profile marked
+`"default": true` is used when nothing else matches. Packaged applications
+also load generated profiles from persistent local application data.
 """
 
 import json
 import os
+import re
+import sys
 
 PROFILE_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     "device_profiles"
 )
+
+
+def writable_profile_dir():
+    if getattr(sys, "frozen", False):
+        return os.path.join(os.environ["LOCALAPPDATA"], "USB_Pentest_Framework", "device_profiles")
+    return PROFILE_DIR
+
 
 DEFAULT_SERIAL = {
     "baudrate": 115200,
@@ -55,34 +64,83 @@ def _matches(pattern, value):
 
 def load_profiles(directory=None, logger=None):
     """Load every valid profile from the profile directory."""
-    directory = directory or PROFILE_DIR
+    directories = [directory] if directory is not None else [PROFILE_DIR]
+    writable = writable_profile_dir() if directory is None else None
+    if writable and os.path.normcase(os.path.abspath(writable)) != os.path.normcase(os.path.abspath(PROFILE_DIR)):
+        directories.append(writable)
     profiles = []
 
-    if not os.path.isdir(directory):
-        return profiles
-
-    for filename in sorted(os.listdir(directory)):
-        if not filename.lower().endswith(".json"):
+    for folder in directories:
+        if not os.path.isdir(folder):
             continue
-        path = os.path.join(directory, filename)
-        try:
-            with open(path, "r", encoding="utf-8") as handle:
-                data = json.load(handle)
-            data["_source"] = filename
-            profiles.append(data)
-        except Exception as ex:
-            if logger:
-                logger(f"[WARN] Invalid device profile {filename}: {ex}")
+        for filename in sorted(os.listdir(folder)):
+            if not filename.lower().endswith(".json"):
+                continue
+            path = os.path.join(folder, filename)
+            try:
+                with open(path, "r", encoding="utf-8") as handle:
+                    data = json.load(handle)
+                data["_source"] = filename
+                profiles.append(data)
+            except (OSError, ValueError, TypeError) as ex:
+                if logger:
+                    logger(f"[WARN] Invalid device profile {path}: {ex}")
 
     return profiles
+
+
+def create_discovered_profile(device, logger=None):
+    """Create a command-free profile for a new USB VID/PID pair."""
+    if not device.get("usb_backed"):
+        return None
+    vid = str(device.get("vid") or "").upper().removeprefix("0X")
+    pid = str(device.get("pid") or "").upper().removeprefix("0X")
+    if not re.fullmatch(r"[0-9A-F]{4}", vid) or not re.fullmatch(r"[0-9A-F]{4}", pid):
+        raise ValueError("USB VID and PID must both be available as four hexadecimal digits")
+
+    for profile in load_profiles(logger=logger):
+        match = profile.get("match") or {}
+        if (match.get("vid") not in (None, "*") and match.get("pid") not in (None, "*")
+                and _matches(match["vid"], vid) and _matches(match["pid"], pid)):
+            return None
+
+    folder = writable_profile_dir()
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, f"auto_{vid}_{pid}.json")
+    data = {
+        "name": f"Discovered USB device {vid}:{pid}",
+        "auto_discovered": True,
+        "description": (
+            "Automatically discovered VID/PID; device identity and serial settings are unverified. "
+            "No commands are configured."
+        ),
+        "match": {"vid": vid, "pid": pid},
+        "discovery": {
+            "name": str(device.get("name") or "Unknown"),
+            "manufacturer": str(device.get("manufacturer") or "Unknown"),
+        },
+        "commands": [],
+    }
+    try:
+        with open(path, "x", encoding="utf-8") as handle:
+            try:
+                json.dump(data, handle, indent=2, ensure_ascii=True)
+                handle.write("\n")
+            except (OSError, TypeError, ValueError):
+                handle.close()
+                os.remove(path)
+                raise
+    except FileExistsError as error:
+        raise FileExistsError(f"Cannot create profile; existing file was not overwritten: {path}") from error
+    return path
 
 
 def find_profile(device, directory=None, logger=None):
     """
     Return the best matching profile for a device, or None.
 
-    Specific VID/PID matches win over wildcard matches, which win over the
-    profile flagged as default.
+    Explicit matching profiles take priority over discovered profiles.
+    Within each group, specific VID/PID matches win over wildcard matches.
     """
     profiles = load_profiles(directory, logger)
     if not profiles:
@@ -114,6 +172,8 @@ def find_profile(device, directory=None, logger=None):
             score += 1
         if pid_pattern not in (None, "*"):
             score += 1
+        if not profile.get("auto_discovered"):
+            score += 3
 
         if score > best_score:
             best = profile

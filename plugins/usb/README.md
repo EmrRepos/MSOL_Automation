@@ -10,6 +10,21 @@ Device selection uses the connected device's identity, not a fixed VID/PID list.
 Use only on authorized devices and protect captures and reports containing
 sensitive information.
 
+On startup and when COM devices are discovered, the application creates a
+command-free profile for each USB VID/PID pair that has no existing exact
+profile. Generated profiles contain the observed name and manufacturer but no
+serial number, protocol commands or verified serial settings. They do not prove
+the device model or security. A missing or invalid VID/PID prevents creation
+and is reported in the event log; discovery continues. Devices that do not
+expose a COM port are not discovered by this workflow.
+
+Profiles are grouped by VID/PID, not physical device. Different products can
+share a USB bridge and VID/PID, so review any existing matching profile before
+running its device-specific commands; a VID/PID match alone does not establish
+model identity. Existing profiles are never overwritten, and a matching
+manually configured profile takes precedence over an automatically generated
+profile.
+
 ## 2. Prerequisites
 
 - **Windows x64** with **Python 3.14 x64** installed; this is the CI-tested environment.
@@ -42,6 +57,9 @@ These commands use the virtual environment directly; activation and PowerShell
 execution-policy changes are not required. Automated reports are saved in
 `reports/usb` under the current working directory. Source-run history and device
 profiles are stored under this plugin's directory.
+Generated profiles are stored in `plugins\usb\device_profiles` for source runs
+and `%LOCALAPPDATA%\USB_Pentest_Framework\device_profiles` for packaged runs.
+Packaged runs load both bundled profiles and these persistent profiles.
 For Windows executable builds and their different data location, see the
 [repository release instructions](../../README.md#build-windows-executables).
 
