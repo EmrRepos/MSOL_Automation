@@ -10,7 +10,6 @@ from core.findings import (
     NOT_AFFECTED,
     ATTACK_SURFACE,
     INFO,
-    LOW,
     MEDIUM,
 )
 

@@ -19,6 +19,15 @@ FUZZ_CASES = (
     ('FUZ-04', 'CIP path length mismatch', bytes.fromhex('0e04200124013001')),
 )
 
+NEGATIVE_CASES = (
+    ('FUZ-05', 'Invalid encapsulation command', b''),
+    ('FUZ-06', 'Nonzero encapsulation options', b''),
+    ('FUZ-08', 'Unregistered session handle reuse', b''),
+    ('FUZ-07', 'Incomplete encapsulation payload', b''),
+)
+ALL_FUZZ_CASES = FUZZ_CASES + NEGATIVE_CASES
+NEGATIVE_CASE_IDS = frozenset(identifier for identifier, _, _ in NEGATIVE_CASES)
+
 
 class FuzzStopped(Exception):
     pass
@@ -41,20 +50,21 @@ class FuzzTestRunner:
             raise ValueError('Specify either case_id or case_ids, not both.')
         selected = (case_id,) if case_id is not None else case_ids
         if selected is not None:
-            valid = {identifier for identifier, _, _ in FUZZ_CASES}
+            valid = {identifier for identifier, _, _ in ALL_FUZZ_CASES}
             if not selected or len(set(selected)) != len(selected) or not set(selected).issubset(valid):
                 raise ValueError('Select one or more distinct executable fuzz tests.')
         selected_set = set(selected) if selected is not None else None
-        if len(FUZZ_CASES) + 2 > 30:
+        if len(ALL_FUZZ_CASES) + 2 > 30:
             raise ValueError('Fuzz suite exceeds the 30-request limit including session setup and cleanup.')
         cancel = cancel if cancel is not None else threading.Event()
         started = time.monotonic()
         deadline = started + 60.0
         connection = EIPConnection(target, self.timeout)
         session = SessionManager(connection)
+        cases = ALL_FUZZ_CASES if selected_set is not None else FUZZ_CASES
         results = [{'id': identifier, 'title': title, 'status': 'not_run',
                     'detail': 'Not reached.', 'exchange_indices': []}
-                   for identifier, title, _ in FUZZ_CASES]
+                   for identifier, title, _ in cases]
         run = {
             'suite': 'bounded-cip-fuzz-v1', 'target': target, 'operator': operator.strip(),
             'authorization_attested': True, 'fuzz_authorization_attested': True,
@@ -95,23 +105,46 @@ class FuzzTestRunner:
                         session.register()
                     finally:
                         last_request = time.monotonic()
-                    for result, (_, _, request) in zip(results, FUZZ_CASES):
+                    for result, (_, _, request) in zip(results, cases):
                         if selected_set is not None and result['id'] not in selected_set:
                             continue
-                        before_request()
                         if progress:
                             progress(f"{result['id']}: starting {result['title']}")
                         index = len(connection.exchanges)
                         try:
-                            payload = struct.pack('<IHHHHHH', 0, 0, 2, 0, 0, 0x00B2, len(request)) + request
-                            _, response = connection.exchange(0x006F, payload, session.handle)
-                            cip = parse_rr_data(response)
-                            result.update(
-                                status='observed',
-                                detail='Response observed; compare status and device behavior with its specification.',
-                                general_status=f'0x{cip.general_status:02X}',
-                                additional_status=list(cip.additional_status), data_hex=cip.data.hex(),
-                            )
+                            stale_handle = 0
+                            if result['id'] == 'FUZ-08':
+                                before_request()
+                                stale_handle = session.handle
+                                try:
+                                    session.close()
+                                finally:
+                                    last_request = time.monotonic()
+                            before_request()
+                            if result['id'] in NEGATIVE_CASE_IDS:
+                                try:
+                                    _, response = connection.exchange_negative(result['id'], stale_handle)
+                                except EncapsulationStatus as exc:
+                                    result.update(status='observed', encapsulation_status=f'0x{exc.status:08X}',
+                                                  detail='Encapsulation rejection observed; review against the device specification.')
+                                else:
+                                    result.update(status='observed', encapsulation_status='0x00000000',
+                                                  detail='Response observed; verify whether the request was accepted and '
+                                                         'compare with the device specification. Not an authentication verdict.')
+                                    if result['id'] == 'FUZ-08':
+                                        cip = parse_rr_data(response)
+                                        result.update(general_status=f'0x{cip.general_status:02X}',
+                                                      additional_status=list(cip.additional_status), data_hex=cip.data.hex())
+                            else:
+                                payload = struct.pack('<IHHHHHH', 0, 0, 2, 0, 0, 0x00B2, len(request)) + request
+                                _, response = connection.exchange(0x006F, payload, session.handle)
+                                cip = parse_rr_data(response)
+                                result.update(
+                                    status='observed',
+                                    detail='Response observed; compare status and device behavior with its specification.',
+                                    general_status=f'0x{cip.general_status:02X}',
+                                    additional_status=list(cip.additional_status), data_hex=cip.data.hex(),
+                                )
                         except EncapsulationStatus as exc:
                             result.update(status='inconclusive', detail=str(exc))
                             raise FuzzStopped('Encapsulation rejection; subsequent cases stopped.') from exc
@@ -123,6 +156,8 @@ class FuzzTestRunner:
                                           detail=str(exc))
                             raise
                         finally:
+                            if result['id'] == 'FUZ-07' and len(connection.exchanges) > index:
+                                connection.broken = True
                             last_request = time.monotonic()
                             result['exchange_indices'] = list(range(index, len(connection.exchanges)))
                             if progress:
@@ -144,6 +179,11 @@ class FuzzTestRunner:
         except (FuzzStopped, OSError, ValueError) as exc:
             run['outcome'] = 'cancelled' if cancel.is_set() else 'incomplete'
             run['stop_reason'] = str(exc)
+        if session.handle and connection.broken:
+            cleanup = 'Socket closed without UnregisterSession; remote session cleanup is unverified.'
+            if run['outcome'] == 'completed':
+                run['outcome'] = 'incomplete'
+            run['stop_reason'] = f"{run['stop_reason']}; {cleanup}" if run['stop_reason'] else cleanup
         for result in results:
             if result['status'] == 'not_run':
                 result['detail'] = ('Not selected for this run.' if selected_set is not None and result['id'] not in selected_set else

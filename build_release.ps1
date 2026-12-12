@@ -26,6 +26,12 @@ if ($version -ne "6.22.3") {
     throw "Expected PyInstaller 6.22.3, found $version. Install requirements-build.txt before building."
 }
 
+$releaseVersion = & $python -B -c "import runpy, sys; print(runpy.run_path(sys.argv[1])['RELEASE_VERSION'])" (Join-Path $root "framework\release_info.py")
+if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($releaseVersion)) {
+    throw "Unable to read the release version from framework\release_info.py."
+}
+Write-Host "Building release v$releaseVersion. Update framework\release_info.py before building a different release."
+
 New-Item -ItemType Directory -Path $output | Out-Null
 $work = Join-Path $output "_build"
 $spec = Join-Path $output "_spec"
@@ -37,7 +43,7 @@ $previousBytecodeSetting = $env:PYTHONDONTWRITEBYTECODE
 try {
     $env:PYTHONDONTWRITEBYTECODE = "1"
     & $python -B -m PyInstaller --onefile --windowed --name USB `
-        --paths $usb --exclude-module PyQt5 --collect-all libusb_package `
+        --paths $usb --paths $root --exclude-module PyQt5 --collect-all libusb_package `
         --add-data "${profiles}:device_profiles" `
         --distpath $output --workpath $work --specpath $spec `
         (Join-Path $root "release_tools\usb_entry.py")
@@ -46,7 +52,7 @@ try {
     }
 
     & $python -B -m PyInstaller --onefile --windowed --name Ethernetip `
-        --paths $ethernet --distpath $output --workpath $work --specpath $spec `
+        --paths $ethernet --paths $root --distpath $output --workpath $work --specpath $spec `
         (Join-Path $ethernet "main.py")
     if ($LASTEXITCODE -ne 0) {
         throw "EtherNet/IP build failed. Inspect the output above; do not distribute this build."

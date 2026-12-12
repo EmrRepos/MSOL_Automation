@@ -1,3 +1,10 @@
+import sys
+from pathlib import Path
+
+if not getattr(sys, "frozen", False):
+    sys.path.append(str(Path(__file__).resolve().parents[3]))
+
+from framework.release_info import about_text
 from PySide6.QtWidgets import (
     QMainWindow,
     QWidget,
@@ -34,6 +41,8 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(
             "USB Validation & Security Testing Console"
         )
+        help_menu = self.menuBar().addMenu("Help")
+        help_menu.addAction("About", self.show_about)
 
         self.resize(1400, 900)
 
@@ -122,6 +131,12 @@ class MainWindow(QMainWindow):
         )
 
         self.update_actions()
+
+    def show_about(self):
+        QMessageBox.about(
+            self, "About USB",
+            about_text("USB Validation & Security Testing Console"),
+        )
 
     def on_device_selected(self, device):
         self.dashboard.set_total_devices(len(self.com_port_panel.devices))

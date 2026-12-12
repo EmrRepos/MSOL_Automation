@@ -12,11 +12,11 @@ class CIPResponse:
     data: bytes
 
 
-def parse_cip_response(payload: bytes) -> CIPResponse:
+def parse_cip_response(payload: bytes, expected_service: int = 0x8E) -> CIPResponse:
     if len(payload) < 4:
         raise ProtocolError('Truncated CIP response header.')
     service, reserved, status, words = struct.unpack_from('<BBBB', payload)
-    if service != 0x8E or reserved:
+    if service != expected_service or reserved:
         raise ProtocolError('Unexpected CIP response service or reserved byte.')
     end = 4 + words * 2
     if end > len(payload):
@@ -25,7 +25,7 @@ def parse_cip_response(payload: bytes) -> CIPResponse:
     return CIPResponse(status, additional, payload[end:])
 
 
-def parse_rr_data(payload: bytes) -> CIPResponse:
+def parse_rr_data(payload: bytes, expected_service: int = 0x8E) -> CIPResponse:
     if len(payload) < 8:
         raise ProtocolError('Truncated SendRRData header.')
     interface, timeout, count = struct.unpack_from('<IHH', payload)
@@ -44,7 +44,7 @@ def parse_rr_data(payload: bytes) -> CIPResponse:
         offset += size
     if offset != len(payload) or items[0] != (0, b'') or items[1][0] != 0x00B2:
         raise ProtocolError('Unexpected CPF item layout or trailing data.')
-    return parse_cip_response(items[1][1])
+    return parse_cip_response(items[1][1], expected_service)
 
 
 def decode_identity_attribute(attribute: int, data: bytes):

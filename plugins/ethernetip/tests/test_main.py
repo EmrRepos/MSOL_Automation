@@ -4,14 +4,100 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from main import main
-from modules.discovery import parse_identity_payload
+from modules.discovery import HEADER, parse_identity_payload
 from test_discovery import identity_payload
 
 
 class CLITests(unittest.TestCase):
+    def test_selected_negative_case_requires_fuzz_authorization_and_reports_evidence(self):
+        from test_protocol import SimulatedSocket
+
+        args = ['fuzz', '192.0.2.10', '--authorized', '--operator', 'Lab', '--case', 'FUZ-08']
+        with redirect_stderr(io.StringIO()), patch('core.connection.socket.create_connection') as connect:
+            with self.assertRaises(SystemExit):
+                main(args)
+            connect.assert_not_called()
+        device = SimulatedSocket()
+        output = io.StringIO()
+        with redirect_stdout(output), patch('core.connection.socket.create_connection', return_value=device), \
+                patch('threading.Event.wait', return_value=False):
+            self.assertEqual(main([*args, '--fuzz-authorized']), 0)
+        run = json.loads(output.getvalue())['live_test_run']
+        self.assertEqual(run['selected_case'], 'FUZ-08')
+        self.assertEqual(device.commands, [0x65, 0x66, 0x6F])
+        self.assertTrue(run['exchanges'][-1]['request_hex'])
+
+    def test_live_write_cli_requires_separate_approval_and_isolation(self):
+        from test_write_tests import WriteSocket
+
+        base = ['write-test', '192.0.2.10', '--authorized', '--operator', 'Isolated lab / ticket']
+        for extra in ([], ['--write-authorized'], ['--isolated-lab']):
+            with self.subTest(extra=extra), redirect_stderr(io.StringIO()), \
+                    patch('core.connection.socket.create_connection') as connect:
+                with self.assertRaises(SystemExit):
+                    main([*base, *extra])
+                connect.assert_not_called()
+        output = io.StringIO()
+        with redirect_stdout(output), patch('core.connection.socket.create_connection', return_value=WriteSocket()), \
+                patch('threading.Event.wait', return_value=False):
+            self.assertEqual(main([*base, '--write-authorized', '--isolated-lab']), 0)
+        run = json.loads(output.getvalue())['live_test_run']
+        self.assertEqual(run['suite'], 'bounded-identity-write-denial-v1')
+        self.assertTrue(run['write_authorization_attested'])
+
+    def test_write_simulation_is_offline_and_rejects_live_targets(self):
+        output = io.StringIO()
+        with redirect_stdout(output), patch('socket.socket') as socket, \
+                patch('socket.create_connection') as connect:
+            self.assertEqual(main(['simulate-write']), 0)
+        socket.assert_not_called()
+        connect.assert_not_called()
+        self.assertEqual(json.loads(output.getvalue())['mode'], 'offline_write_simulation')
+        for extra in (['192.0.2.10'], ['--authorized'], ['--fuzz-authorized'], ['--case', 'CIP-01']):
+            with self.subTest(extra=extra), redirect_stderr(io.StringIO()), \
+                    patch('main.run_write_simulation') as simulate:
+                with self.assertRaises(SystemExit):
+                    main(['simulate-write', *extra])
+                simulate.assert_not_called()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'simulation.json'
+            with redirect_stdout(io.StringIO()), patch('socket.create_connection') as connect:
+                self.assertEqual(main(['simulate-write', '--output', str(path)]), 0)
+            connect.assert_not_called()
+            self.assertTrue(json.loads(path.read_text(encoding='utf-8'))['synthetic'])
+
+    def test_policy_is_checked_before_network_and_does_not_add_requests(self):
+        from test_live_tests import DeviceSocket
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'policy.json'
+            profile = {'name': 'Lab', 'target': '192.0.2.10', 'policy_reference': 'Lab policy',
+                       'network_vantage': 'Test VLAN', 'read_access': {'CIP-01': 'deny'}}
+            path.write_text(json.dumps(profile), encoding='utf-8')
+            arguments = ['test', '192.0.2.10', '--authorized', '--operator', 'Lab',
+                         '--case', 'CIP-01', '--profile', str(path)]
+            device = DeviceSocket()
+            output = io.StringIO()
+            with redirect_stdout(output), patch('core.connection.socket.create_connection', return_value=device), \
+                    patch('threading.Event.wait', return_value=False):
+                self.assertEqual(main(arguments), 0)
+            self.assertEqual(device.commands, [0x65, 0x6F, 0x66])
+            self.assertEqual(json.loads(output.getvalue())['security_policy']['policy_violation_count'], 1)
+            profile['target'] = '192.0.2.11'
+            path.write_text(json.dumps(profile), encoding='utf-8')
+            with redirect_stderr(io.StringIO()), patch('core.connection.socket.create_connection') as connect:
+                with self.assertRaises(SystemExit):
+                    main(arguments)
+                connect.assert_not_called()
+            with redirect_stderr(io.StringIO()), patch('core.connection.socket.create_connection') as connect:
+                with self.assertRaises(SystemExit):
+                    main(['fuzz', '192.0.2.10', '--authorized', '--fuzz-authorized',
+                          '--operator', 'Lab', '--profile', str(path)])
+                connect.assert_not_called()
+
     def test_catalog_is_offline(self):
         output = io.StringIO()
         with redirect_stdout(output), patch('main.Discovery.discover') as discover:
@@ -30,6 +116,33 @@ class CLITests(unittest.TestCase):
         with patch('ui.launch') as launch:
             self.assertEqual(main([]), 0)
             launch.assert_called_once()
+
+    def test_cip_security_evidence_cli_is_offline_and_scoped(self):
+        data = {
+            'name': 'Lab CIP Security', 'target': '192.0.2.10',
+            'evidence_reference': 'OT-123', 'source': 'Approved config export',
+            'mode': 'enabled', 'secure_transports': ['TLS'],
+            'legacy_plaintext': 'denied', 'peer_identity_mapping': 'verified',
+            'certificate_trust': 'managed', 'certificate_lifecycle': 'managed',
+            'certificates': [],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'cip.json'
+            path.write_text(json.dumps(data), encoding='utf-8')
+            output = io.StringIO()
+            with redirect_stdout(output), patch('main.Discovery.discover', return_value=[]):
+                code = main(['discover', '192.0.2.10', '--authorized', '--operator', 'Lab',
+                             '--cip-security-evidence', str(path)])
+            self.assertEqual(code, 0)
+            report = json.loads(output.getvalue())
+            self.assertEqual(report['cip_security']['evidence']['evidence_reference'], 'OT-123')
+            data['target'] = '192.0.2.11'
+            path.write_text(json.dumps(data), encoding='utf-8')
+            with redirect_stderr(io.StringIO()), patch('main.Discovery.discover') as discover:
+                with self.assertRaises(SystemExit):
+                    main(['discover', '192.0.2.10', '--authorized', '--operator', 'Lab',
+                          '--cip-security-evidence', str(path)])
+                discover.assert_not_called()
 
     def test_discovery_report(self):
         output = io.StringIO()
@@ -115,6 +228,27 @@ class CLITests(unittest.TestCase):
         report = json.loads(output.getvalue())
         self.assertEqual(report['live_test_run']['selected_case'], 'CIP-03')
         self.assertEqual(report['reproduction']['cli_arguments'][-2:], ['--case', 'CIP-03'])
+
+    def test_udp_discovery_cli_requires_authorization_and_reports_transport(self):
+        payload = identity_payload()
+        response = HEADER.pack(0x0063, len(payload), 0, 0, bytes(8), 0) + payload
+        datagram = MagicMock()
+        datagram.recvfrom.return_value = (response, ('192.0.2.10', 44818))
+        arguments = ['test', '192.0.2.10', '--operator', 'Lab', '--case', 'ENIP-06']
+        with redirect_stderr(io.StringIO()), patch('modules.discovery.socket.socket') as create_socket:
+            with self.assertRaises(SystemExit):
+                main(arguments)
+            create_socket.assert_not_called()
+        output = io.StringIO()
+        with redirect_stdout(output), patch('modules.discovery.socket.socket', return_value=datagram), \
+                patch('core.connection.socket.create_connection') as connect:
+            self.assertEqual(main([*arguments, '--authorized']), 0)
+        connect.assert_not_called()
+        create_socket.assert_not_called()
+        report = json.loads(output.getvalue())
+        self.assertEqual(report['scope']['transport'], 'UDP 44818')
+        self.assertEqual(report['scope']['request'], 'Single-target UDP ListIdentity (0x0063)')
+        self.assertEqual(report['live_test_run']['exchanges'][0]['transport'], 'UDP')
 
     def test_multiple_mixed_cases_report_reproduction(self):
         from test_live_tests import DeviceSocket

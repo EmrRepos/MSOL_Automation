@@ -1,1 +1,11 @@
 /release/
+/release-*/
+/build/
+/dist/
+/USB.spec
+/Ethernetip.spec
+/reports/
+/plugins/usb/reports/
+__pycache__/
+*.py[cod]
+.venv/
