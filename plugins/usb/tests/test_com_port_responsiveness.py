@@ -370,9 +370,7 @@ class SidebarLayoutTests(unittest.TestCase):
     def test_help_about_displays_release_information(self):
         from framework.release_info import RELEASE_VERSION
 
-        with patch("core.test_runner.TestHistoryDB"), patch("core.test_runner.ReportGenerator"), patch(
-            "ui.com_port_panel.COMPortPanel.start_monitoring"
-        ):
+        with patch("core.test_runner.TestHistoryDB"), patch("core.test_runner.ReportGenerator"):
             window = MainWindow()
             try:
                 help_menu = window.menuBar().actions()[0].menu()
@@ -383,6 +381,22 @@ class SidebarLayoutTests(unittest.TestCase):
                 self.assertIn(f"v{RELEASE_VERSION}", text)
                 self.assertIn("project author: Kishor Rankhamb", text)
                 self.assertIn("EmrRepo", text)
+            finally:
+                window.close()
+                window.deleteLater()
+                self.app.processEvents()
+
+    def test_settings_action_is_beside_help_and_opens_dialog(self):
+        with patch("core.test_runner.TestHistoryDB"), patch("core.test_runner.ReportGenerator"):
+            window = MainWindow()
+            try:
+                actions = window.menuBar().actions()
+                self.assertEqual([action.text() for action in actions], ["Help", "Settings"])
+                with patch("ui.main_window.SettingsDialog") as dialog:
+                    actions[1].trigger()
+                dialog.assert_called_once_with()
+                dialog.return_value.exec.assert_called_once_with()
+                self.assertFalse(hasattr(window.toolbar, "settings_btn"))
             finally:
                 window.close()
                 window.deleteLater()

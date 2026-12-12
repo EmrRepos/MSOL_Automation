@@ -13,6 +13,39 @@ QLabel {
     background: transparent;
 }
 
+QMenuBar {
+    background-color: #F4F7FA;
+    padding: 4px 6px;
+    spacing: 6px;
+}
+QMenuBar::item {
+    background-color: #E8EEF5;
+    color: #243247;
+    border: 1px solid #BAC7D4;
+    border-radius: 5px;
+    padding: 5px 14px;
+    font-weight: bold;
+}
+QMenuBar::item:selected {
+    background-color: #D8E5F2;
+    border: 1px solid #1769AA;
+}
+QMenuBar::item:pressed {
+    background-color: #C4D5E6;
+}
+QMenu {
+    background-color: #FFFFFF;
+    border: 1px solid #BAC7D4;
+    padding: 4px;
+}
+QMenu::item {
+    padding: 6px 24px 6px 12px;
+}
+QMenu::item:selected {
+    background-color: #D8E5F2;
+    color: #243247;
+}
+
 QGroupBox {
     background-color: #FFFFFF;
     border: 1px solid #D7E0E9;

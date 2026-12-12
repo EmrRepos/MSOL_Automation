@@ -185,6 +185,7 @@ available in [TEST_PROFILES.md](TEST_PROFILES.md).
 7. Click **VIEW REPORTS** to open Report Center and view saved PDF/CSV reports.
 
 On smaller windows, scroll the left sidebar to reach all test controls.
+Open **Settings** beside **Help** in the menu bar to view settings.
 The selected port remains selected when another port is detected; if it is
 disconnected, check the newly displayed selection before starting another run.
 The results tab opens automatically when the standard suite starts. **View Results**

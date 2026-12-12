@@ -43,6 +43,7 @@ class MainWindow(QMainWindow):
         )
         help_menu = self.menuBar().addMenu("Help")
         help_menu.addAction("About", self.show_about)
+        self.menuBar().addAction("Settings", self.open_settings)
 
         self.resize(1400, 900)
 
@@ -111,10 +112,6 @@ class MainWindow(QMainWindow):
         )
 
         central.setLayout(layout)
-
-        self.toolbar.settings_btn.clicked.connect(
-            self.open_settings
-        )
 
         self.toolbar.start_btn.clicked.connect(self.test_panel.start_test)
         self.toolbar.stop_btn.clicked.connect(self.test_panel.stop_test)
