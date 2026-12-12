@@ -23,7 +23,7 @@ The objective of this document is to explain:
 This single selector entry groups exactly seven checks: Enumeration Validation,
 Descriptor Validation, Descriptor Robustness Test, Endpoint Validation,
 CDC Validation, HID Validation and Storage Validation. Their individual
-selector entries are removed; the plugin implementations remain reusable.
+selector entries are informational and cannot be run separately.
 The checks run sequentially and
 produces a live results table plus one combined PDF/CSV report set (no JSON).
 The checks run once. Automated profiles finish 10 seconds after the checks
@@ -44,11 +44,20 @@ mode never substitutes simulation for real I/O.
 Stress checks are separate selector entries requiring confirmation, not suite
 options or result rows. Active security probes, reconnect, manual serial
 console and packet analysis remain separate. All serial configuration and
-manual communication use **Serial Console** only; the duplicate suite serial
-settings and HEX exchange controls have been removed. The suite never opens a
-serial port or sends protocol commands. Serial access and command/response
-checks do not appear in the seven-row result table/report. CDC evidence
-checks remain part of the suite without proving device command acceptance.
+manual communication use **Serial Console**; the duplicate suite serial
+settings and HEX exchange controls have been removed. In hardware mode CDC
+Validation opens the serial port and passively receives unsolicited data using
+the matched profile's serial settings. It sends no commands. Opening the port
+may change serial control lines; silence or inaccessible serial access is BLOCKED.
+Received data does not prove command acceptance.
+
+The Security Testing category lists the 25 spreadsheet cases. USB-12, USB-13
+and USB-14 can collect read-only live descriptor evidence for a selected USB or
+COM device with a unique matching USB serial number. They remain BLOCKED without an
+expected authorization and exposure policy; observations do not constitute a
+security pass. The remaining cases are not implemented and cannot be started.
+They are distinct from the existing security reviews. Select **USB devices**
+to discover non-COM devices; other workflows still require COM selection.
 
 See [One-click applicable device suite](README.md#one-click-applicable-device-suite)
 for prerequisites, cancellation and outcome semantics. Descriptor Robustness
@@ -171,7 +180,8 @@ Connection Verified
 
 ## Purpose
 
-Validates Communication Device Class devices.
+Checks CDC interface or correlated driver evidence and observes unsolicited
+data from the selected device in hardware mode.
 
 ## Typical Devices
 
@@ -186,38 +196,24 @@ Validates Communication Device Class devices.
 
 Verifies CDC class identification.
 
-### COM Port Assignment
+### Passive serial reception
 
-Verifies assignment of communication port.
-
-### VID Validation
-
-Verifies vendor identification.
-
-### PID Validation
-
-Verifies product identification.
-
-### Connection Verification
-
-Verifies current connection.
+Reads unsolicited bytes from the selected COM port without sending a request.
+The actual received bytes are included in the report.
 
 ## PASS Conditions
 
-CDC device enumerates correctly.
+CDC is established and at least one unsolicited byte is received.
 
 ## FAIL Conditions
 
-Device is not CDC or missing communication interface.
+Unavailable CDC evidence, hardware access, or unsolicited bytes yields BLOCKED;
+an absent matching interface is SKIPPED.
 
 ## Example Output
 
 ```text
-CDC Device Detected
-COM Port Assigned
-VID Present
-PID Present
-Device Connected
+Received bytes are recorded as hexadecimal in the check evidence.
 ```
 
 ---
@@ -315,29 +311,21 @@ Missing storage characteristics.
 
 ## Purpose
 
-Verifies consistency after reconnect events.
+Observes 51 operator-driven disconnect and reconnect events for a selected COM port.
 
 ## Checks Performed
 
-### Device Name Verification
-
-### VID Verification
-
-### PID Verification
-
-### Connection Verification
-
-### Identity Preservation
-
-Checks whether reconnect causes identity changes.
+Each cycle waits for the selected port to disappear and then return with matching
+USB identity. Follow the prompts; each phase times out after 120 seconds.
+Hardware mode and a verifiable serial number or hardware identity are required.
 
 ## PASS Conditions
 
-Device identity remains consistent.
+All 51 disappearance/reappearance cycles complete with matching identity.
 
 ## FAIL Conditions
 
-Identity changes detected.
+Identity changes or a phase times out. Cancellation yields CANCELLED.
 
 ---
 
@@ -345,37 +333,20 @@ Identity changes detected.
 
 ## Purpose
 
-Evaluates device stability during monitoring cycles.
+Observes the same 51 physical reconnect cycles as Reconnect Validation.
+This is not continuous uptime monitoring, a full-load test, or a protocol test.
 
 ## Checks Performed
 
-### Device Presence
-
-### VID Verification
-
-### PID Verification
-
-### Connection Stability
-
-### Disconnect Event Detection
+See Reconnect Validation for prerequisites, identity checks and timeouts.
 
 ## PASS Conditions
 
-Stable operation through monitoring cycles.
+All 51 manual reconnect cycles complete.
 
 ## FAIL Conditions
 
-Unexpected disconnects detected.
-
-## Example Output
-
-```text
-Stability Cycle 1/5 Passed
-Stability Cycle 2/5 Passed
-Stability Cycle 3/5 Passed
-Stability Cycle 4/5 Passed
-Stability Cycle 5/5 Passed
-```
+Identity changes or a phase times out. Cancellation yields CANCELLED.
 
 ---
 

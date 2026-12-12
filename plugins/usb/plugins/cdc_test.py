@@ -1,185 +1,36 @@
 from plugins.base import TestPlugin
-from core import hardware_helpers as _hw
+from core import device_profile
+from core import hardware_helpers
 
 
 class CDCValidationTest(TestPlugin):
-
     name = "CDC Validation"
 
     def execute(self, device, logger, use_hardware=False):
-
-        logger(
-            "[INFO] Starting CDC Validation"
+        logger("[INFO] Starting receive-only CDC validation.")
+        details = ["Receive-only observation; no data was transmitted to the device."]
+        if not use_hardware:
+            details.append("Hardware mode is disabled; no device data was received.")
+            return {"status": "BLOCKED", "passed": 0, "total": 1, "details": details}
+        port = device.get("port")
+        if not port or port == "N/A":
+            details.append("No COM port is available for passive reception.")
+            return {"status": "BLOCKED", "passed": 0, "total": 1, "details": details}
+        profile = device_profile.find_profile(device, logger=logger)
+        settings = device_profile.serial_settings(profile)
+        data, error = hardware_helpers.serial_receive(
+            port, settings["baudrate"], settings["timeout"], settings["read_size"]
         )
-
-        logger(
-            "--------------------------------"
-        )
-
-        logger(
-            "[INFO] CDC Information"
-        )
-
-        logger(
-            f"Device Name : {device.get('name','Unknown')}"
-        )
-
-        logger(
-            f"COM Port    : {device.get('port','N/A')}"
-        )
-
-        logger(
-            f"VID         : {device.get('vid','N/A')}"
-        )
-
-        logger(
-            f"PID         : {device.get('pid','N/A')}"
-        )
-
-        logger(
-            "--------------------------------"
-        )
-
-        checks = []
-        details = []
-
-        if device.get("usb_class") == "CDC":
-
-            logger(
-                "[PASS] CDC Device Detected"
-            )
-
-            checks.append(True)
-
-            details.append(
-                "CDC Class Detected"
-            )
-
-        else:
-
-            logger(
-                "[FAIL] Device Is Not CDC"
-            )
-
-            checks.append(False)
-
-        port = device.get(
-            "port",
-            "N/A"
-        )
-
-        if port != "N/A":
-
-            logger(
-                f"[PASS] COM Port Assigned : {port}"
-            )
-
-            checks.append(True)
-
-            details.append(
-                f"COM Port {port}"
-            )
-
-        else:
-
-            logger(
-                "[FAIL] COM Port Not Assigned"
-            )
-
-            checks.append(False)
-
-        # If hardware mode requested, verify that the serial port is usable
-        if use_hardware and port != "N/A":
-            try:
-                success, info = _hw.cdc_check(port, logger)
-                if success:
-                    logger("[PASS] CDC serial port accessible")
-                    checks.append(True)
-                    details.append("Serial port accessible")
-                else:
-                    logger(f"[FAIL] Serial port check failed: {info}")
-                    checks.append(False)
-            except Exception as ex:
-                logger(f"[WARN] Hardware CDC check error: {ex}")
-                checks.append(False)
-
-        if device.get("vid") != "N/A":
-
-            logger(
-                "[PASS] VID Present"
-            )
-
-            checks.append(True)
-
-            details.append(
-                "VID Present"
-            )
-
-        else:
-
-            logger(
-                "[FAIL] VID Missing"
-            )
-
-            checks.append(False)
-
-        if device.get("pid") != "N/A":
-
-            logger(
-                "[PASS] PID Present"
-            )
-
-            checks.append(True)
-
-            details.append(
-                "PID Present"
-            )
-
-        else:
-
-            logger(
-                "[FAIL] PID Missing"
-            )
-
-            checks.append(False)
-
-        if device.get("status") == "Connected":
-
-            logger(
-                "[PASS] Device Connected"
-            )
-
-            checks.append(True)
-
-            details.append(
-                "Connected"
-            )
-
-        else:
-
-            logger(
-                "[FAIL] Device Not Connected"
-            )
-
-            checks.append(False)
-
-        total = len(checks)
-        passed = sum(checks)
-
-        logger(
-            f"[INFO] CDC Validation Result : {passed}/{total}"
-        )
-
-        return {
-
-            "status":
-                "PASS"
-                if passed == total
-                else "FAIL",
-
-            "passed": passed,
-
-            "total": total,
-
-            "details": details
-        }
+        if error:
+            logger(f"[WARN] Passive CDC reception unavailable: {error}")
+            details.append(f"Passive reception unavailable: {error}")
+            return {"status": "BLOCKED", "passed": 0, "total": 1, "details": details}
+        if not data:
+            logger("[WARN] No unsolicited CDC bytes received during the observation window.")
+            details.append("No unsolicited bytes received during the observation window.")
+            return {"status": "BLOCKED", "passed": 0, "total": 1, "details": details}
+        evidence = f"Received {len(data)} bytes from {port}: {data.hex(' ')}"
+        logger(f"[INFO] {evidence}")
+        details.append(evidence)
+        details.append("Unsolicited bytes do not establish command acceptance or protocol correctness.")
+        return {"status": "PASS", "passed": 1, "total": 1, "details": details}

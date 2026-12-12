@@ -1,0 +1,185 @@
+import threading
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from core import reconnect_cycles
+from core.hardware_helpers import serial_receive
+from core.test_runner import TestRunner
+from plugins.cdc_test import CDCValidationTest
+from plugins.reconnect_test import ReconnectValidationTest
+from plugins.stability_test import StabilityValidationTest
+from plugins.security_descriptor_evidence import (
+    DescriptorDisclosureEvidence, EnumerationSecurityEvidence, EndpointExposureEvidence,
+)
+
+
+DEVICE = {
+    "name": "Test device", "port": "COM6", "vid": "1234", "pid": "5678",
+    "serial": "device-1", "usb_class": "CDC",
+}
+
+
+class ReconnectTests(unittest.TestCase):
+    def test_both_profiles_require_51_observed_disconnects_and_reconnects(self):
+        port = SimpleNamespace(device="COM6")
+        for plugin in (ReconnectValidationTest, StabilityValidationTest):
+            with self.subTest(plugin=plugin), \
+                 patch("core.reconnect_cycles.refresh_device") as refresh, \
+                 patch("core.reconnect_cycles.list_ports.comports",
+                       side_effect=[item for _ in range(51) for item in ([], [port])]) as ports:
+                phases = []
+                result = plugin().execute(DEVICE, Mock(), True, phase_callback=phases.append)
+                self.assertEqual(result["status"], "PASS")
+                self.assertEqual((result["passed"], result["total"]), (51, 51))
+                self.assertEqual(ports.call_count, 102)
+                self.assertEqual(refresh.call_count, 52)
+                self.assertEqual(len(phases), 102)
+
+    def test_identity_change_and_cancellation_do_not_pass(self):
+        port = SimpleNamespace(device="COM6")
+        with patch("core.reconnect_cycles.refresh_device", side_effect=[DEVICE, ConnectionError("replaced")]), \
+             patch("core.reconnect_cycles.list_ports.comports", side_effect=[[], [port]]):
+            result = ReconnectValidationTest().execute(DEVICE, Mock(), True)
+        self.assertEqual(result["status"], "FAIL")
+        self.assertIn("replaced", " ".join(result["details"]))
+        cancel = threading.Event()
+        cancel.set()
+        with patch("core.reconnect_cycles.refresh_device"):
+            result = StabilityValidationTest().execute(DEVICE, Mock(), True, cancel)
+        self.assertEqual(result["status"], "CANCELLED")
+        self.assertEqual(result["passed"], 0)
+
+    def test_metadata_mode_does_not_claim_reconnects(self):
+        result = ReconnectValidationTest().execute(DEVICE, Mock(), False)
+        self.assertEqual(result["status"], "BLOCKED")
+
+    def test_disconnect_timeout_fails_instead_of_counting_cached_presence(self):
+        port = SimpleNamespace(device="COM6")
+        with patch("core.reconnect_cycles.refresh_device"), \
+             patch("core.reconnect_cycles.list_ports.comports", return_value=[port]), \
+             patch("core.reconnect_cycles.time.monotonic", side_effect=[0, 121]):
+            result = ReconnectValidationTest().execute(DEVICE, Mock(), True)
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(result["passed"], 0)
+        self.assertIn("timed out", " ".join(result["details"]))
+
+
+class PassiveCDCTests(unittest.TestCase):
+    def test_serial_read_never_writes_and_returns_actual_bytes(self):
+        connection = Mock()
+        connection.read.side_effect = [b"\x42", b"\x99"]
+        connection.in_waiting = 1
+        with patch("serial.Serial") as serial:
+            serial.return_value.__enter__.return_value = connection
+            data, error = serial_receive("COM6", 115200, 1, 256)
+        self.assertEqual(data, b"\x42\x99")
+        self.assertIsNone(error)
+        connection.write.assert_not_called()
+        connection.reset_input_buffer.assert_not_called()
+
+    def test_received_bytes_are_reported_but_silence_and_errors_are_blocked(self):
+        plugin = CDCValidationTest()
+        for data, error, expected in ((b"\x42\x99", None, "PASS"), (b"", None, "BLOCKED"),
+                                      (b"", "port busy", "BLOCKED")):
+            with self.subTest(expected=expected, error=error), \
+                 patch("plugins.cdc_test.device_profile.find_profile", return_value=None), \
+                 patch("plugins.cdc_test.hardware_helpers.serial_receive", return_value=(data, error)):
+                result = plugin.execute(DEVICE, Mock(), True)
+                self.assertEqual(result["status"], expected)
+                if data:
+                    self.assertIn("42 99", " ".join(result["details"]))
+        self.assertEqual(plugin.execute(DEVICE, Mock(), False)["status"], "BLOCKED")
+
+
+class SecurityDescriptorEvidenceTests(unittest.TestCase):
+    def test_selected_device_evidence_is_collected_but_never_certifies_policy(self):
+        descriptors = {
+            "idVendor": "0x1234", "idProduct": "0x5678",
+            "strings": {"serial_number": "device-1", "product": "fixture"},
+            "interfaces_available": True, "interfaces": [{"endpoints": [{}, {}]}],
+        }
+        cases = (
+            (DescriptorDisclosureEvidence, "product"),
+            (EnumerationSecurityEvidence, "0x1234"),
+            (EndpointExposureEvidence, "2 endpoint"),
+        )
+        for plugin, expected in cases:
+            with self.subTest(plugin=plugin), \
+                 patch("plugins.security_descriptor_evidence.refresh_device") as refresh, \
+                 patch("plugins.security_descriptor_evidence.verify_unique_usb_serial") as unique, \
+                 patch("plugins.security_descriptor_evidence.read_descriptors", return_value=(True, descriptors)) as read:
+                result = plugin().execute(DEVICE, Mock(), True)
+                self.assertEqual(result["status"], "BLOCKED")
+                self.assertIn(expected, " ".join(result["details"]))
+                self.assertIn("policy", " ".join(result["details"]))
+                self.assertEqual(refresh.call_count, 2)
+                self.assertEqual(unique.call_count, 2)
+                read.assert_called_once_with("1234", "5678", unittest.mock.ANY, require_unique=True)
+
+    def test_no_hardware_or_unverifiable_identity_never_collects_evidence(self):
+        plugin = EnumerationSecurityEvidence()
+        with patch("plugins.security_descriptor_evidence.read_descriptors") as read:
+            self.assertEqual(plugin.execute(DEVICE, Mock(), False)["status"], "BLOCKED")
+            self.assertEqual(plugin.execute(dict(DEVICE, serial="N/A"), Mock(), True)["status"], "BLOCKED")
+            read.assert_not_called()
+        logger = Mock()
+        with patch("plugins.security_descriptor_evidence.refresh_device"), \
+             patch("plugins.security_descriptor_evidence.verify_unique_usb_serial"), \
+             patch("plugins.security_descriptor_evidence.read_descriptors") as read:
+            def other_device(vid, pid, log, **kwargs):
+                log("other device descriptor")
+                return True, {"strings": {"serial_number": "other"}}
+            read.side_effect = other_device
+            result = plugin.execute(DEVICE, logger, True)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertNotIn("other device descriptor", str(logger.call_args_list))
+        self.assertIn("does not match", result["details"][0])
+
+    def test_device_loss_after_read_discards_evidence(self):
+        with patch("plugins.security_descriptor_evidence.refresh_device",
+                   side_effect=[DEVICE, ConnectionError("Device removed")]), \
+             patch("plugins.security_descriptor_evidence.verify_unique_usb_serial"), \
+             patch("plugins.security_descriptor_evidence.read_descriptors",
+                   return_value=(True, {"strings": {"serial_number": "device-1"}})):
+            result = EnumerationSecurityEvidence().execute(DEVICE, Mock(), True)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertIn("removed", result["details"][0])
+
+    def test_non_com_device_uses_usb_identity_and_ambiguous_identity_blocks_io(self):
+        device = dict(DEVICE, port="N/A", discovery="usb", device_id="USB\\fixture")
+        with patch("plugins.security_descriptor_evidence.refresh_usb_device") as refresh, \
+             patch("plugins.security_descriptor_evidence.verify_unique_usb_serial",
+                   side_effect=ConnectionError("ambiguous")) as unique, \
+             patch("plugins.security_descriptor_evidence.read_descriptors") as read:
+            result = EnumerationSecurityEvidence().execute(device, Mock(), True)
+        self.assertIn("ambiguous", result["details"][0])
+        refresh.assert_called_once_with(device)
+        unique.assert_called_once_with(device)
+        read.assert_not_called()
+
+    def test_runner_exports_blocked_security_evidence(self):
+        descriptors = {
+            "idVendor": "0x1234", "idProduct": "0x5678",
+            "strings": {"serial_number": "device-1"},
+        }
+        with patch("core.test_runner.TestHistoryDB"), \
+             patch("core.test_runner.ReportGenerator") as reporter, \
+             patch("core.test_runner.AUTO_FINISH_DELAY_SECONDS", 0), \
+             patch("plugins.security_descriptor_evidence.refresh_device"), \
+             patch("plugins.security_descriptor_evidence.verify_unique_usb_serial"), \
+             patch("plugins.security_descriptor_evidence.read_descriptors", return_value=(True, descriptors)):
+            runner = TestRunner()
+            finished = Mock()
+            runner.start(EnumerationSecurityEvidence.name, DEVICE, Mock(), Mock(),
+                         use_hardware=True, finished_callback=finished)
+            runner.worker_thread.join(10)
+        self.assertFalse(runner.running)
+        finished.assert_called_once_with("BLOCKED")
+        report = reporter.return_value.export_suite.call_args.args[0]
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertIn("0x1234", " ".join(report["results"][0]["details"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -94,8 +94,7 @@ class AutoFinishTests(unittest.TestCase):
                         self.join_worker()
                         self.assertFalse(self.runner.running)
                         execute.assert_called_once()
-                        self.assertTrue(self.reporter.export_suite.called if profile == SUITE_NAME
-                                        else self.reporter.export_pdf.called)
+                        self.assertTrue(self.reporter.export_suite.called)
                     finally:
                         self.runner.stop()
                         self.join_worker()
@@ -137,9 +136,40 @@ class AutoFinishTests(unittest.TestCase):
             self.join_worker()
         execute.assert_called_once()
         self.database.save_result.assert_called_once()
-        self.reporter.export_pdf.assert_called_once()
-        self.reporter.export_csv.assert_called_once()
+        self.reporter.export_suite.assert_called_once()
         self.assertFalse(self.runner.running)
+
+    def test_individual_report_uses_suite_layout_and_preserves_evidence(self):
+        plugin = Mock()
+        def execute(device, logger, hardware):
+            logger("Observed actual data")
+            return {"status": "BLOCKED", "details": ["Evidence unavailable"]}
+        plugin.return_value.execute.side_effect = execute
+        self.runner.plugins["Descriptor Validation"] = plugin
+        with patch.object(self.runner._stop_requested, "wait", return_value=False):
+            self.runner.start("Descriptor Validation", DEVICE, Mock(), Mock())
+            self.join_worker()
+        report = self.reporter.export_suite.call_args.args[0]
+        self.assertEqual(report["suite"], "Descriptor Validation")
+        self.assertEqual(report["results"][0]["status"], "BLOCKED")
+        self.assertIn("Evidence unavailable", report["results"][0]["details"])
+        self.assertIn("Observed actual data", report["results"][0]["log"])
+
+    def test_cancelled_plugin_still_exports_report(self):
+        plugin = Mock()
+        def execute(device, logger, hardware):
+            self.runner.stop()
+            return {"status": "CANCELLED", "details": ["Cancelled during check"]}
+        plugin.return_value.execute.side_effect = execute
+        self.runner.plugins["Descriptor Validation"] = plugin
+        finished = Mock()
+        with patch.object(self.runner._stop_requested, "wait", return_value=False):
+            self.runner.start("Descriptor Validation", DEVICE, Mock(), Mock(), finished_callback=finished)
+            self.join_worker()
+        report = self.reporter.export_suite.call_args.args[0]
+        self.assertEqual(report["status"], "CANCELLED")
+        self.assertIn("Cancelled during check", report["results"][0]["details"])
+        finished.assert_called_once_with("CANCELLED")
 
     def test_stop_during_initial_progress_does_not_execute_plugin(self):
         plugin = Mock()

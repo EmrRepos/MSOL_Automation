@@ -130,7 +130,6 @@ class MainWindow(QMainWindow):
             self.on_device_selected
         )
 
-        self.com_port_panel.start_monitoring()
         self.update_actions()
 
     def show_about(self):
@@ -147,6 +146,8 @@ class MainWindow(QMainWindow):
         self.toolbar.start_btn.setEnabled(
             bool(self.test_panel.selected_device)
             and not self.test_panel.runner.running
+            and not self.test_panel.suite_active
+            and self.test_panel.selection_is_runnable()
         )
 
     def show_suite_results(self):
@@ -194,6 +195,6 @@ class MainWindow(QMainWindow):
             return
         if self.test_panel.serial_console is not None:
             self.test_panel.serial_console.close()
-        self.com_port_panel.stop_monitoring()
+        self.com_port_panel.stop_scanning()
 
         super().closeEvent(event)

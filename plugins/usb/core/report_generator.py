@@ -345,8 +345,8 @@ class ReportGenerator:
                     "Review all outcomes and limitations."
                 )
             paragraph(
-                "USB/OS observations do not verify device commands, measurements or protocol correctness. "
-                "Unavailable descriptors remain BLOCKED."
+                "Review each check's evidence and limitations. USB/OS observations alone do not verify "
+                "device commands, measurements or protocol correctness. Unavailable evidence remains BLOCKED."
             )
             paragraph("Device details", "Heading2")
             bullets(result["device"])
@@ -375,8 +375,10 @@ class ReportGenerator:
                 }
                 if changes:
                     bullets({"Observed identity differences from selected device": changes})
-                else:
+                elif row.get("observed_device"):
                     paragraph("Observed identity matches the device identity above.")
+                else:
+                    paragraph("No separate live identity snapshot was recorded for this check.")
                 for detail in row["details"]:
                     bullets(detail)
             paragraph("Diagnostic log appendix (duplicate lines omitted)", "Heading2")

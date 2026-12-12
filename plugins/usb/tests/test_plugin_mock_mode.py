@@ -53,7 +53,7 @@ class PluginMockModeTests(unittest.TestCase):
                         device_for(name), logs.append, use_hardware=False
                     )
 
-                    self.assertIn(result["status"], ("PASS", "FAIL"))
+                    self.assertIn(result["status"], ("PASS", "FAIL", "BLOCKED"))
                     self.assertIsInstance(result["passed"], int)
                     self.assertIsInstance(result["total"], int)
                     self.assertIsInstance(result["details"], list)
