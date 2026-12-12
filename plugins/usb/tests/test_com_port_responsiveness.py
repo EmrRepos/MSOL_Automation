@@ -15,6 +15,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton, QStyle, QStyleOptionComboBox
 
 from core.com_port_manager import COMPortManager
+from core.usb_device_manager import USBDeviceManager, refresh_usb_device, verify_unique_usb_serial
 from core.theme import LIGHT_THEME
 from ui.com_port_panel import COMPortPanel, _PortScanner
 from ui.main_window import MainWindow
@@ -81,7 +82,7 @@ class MetadataCacheTests(unittest.TestCase):
         scanner = _PortScanner(manager)
         messages, completed = [], []
         scanner.profile_message.connect(messages.append)
-        scanner.completed.connect(lambda result, error: completed.append((result, error)))
+        scanner.completed.connect(lambda result, error, kind, generation: completed.append((result, error)))
         with patch("ui.com_port_panel.create_discovered_profile", side_effect=[
             "created.json", ValueError("VID unavailable"), None, ValueError("VID unavailable")
         ]):
@@ -108,6 +109,43 @@ class MetadataCacheTests(unittest.TestCase):
                 ["auto_1234_5678.json", "auto_ABCD_0001.json"],
             )
         self.assertEqual(sum("Created command-free USB profile" in message for message in messages), 2)
+
+
+class USBDiscoveryTests(unittest.TestCase):
+    def test_present_physical_usb_nodes_are_listed_without_com_or_profiles(self):
+        def node(device_id, name):
+            return (device_id, name, "Vendor", "HIDClass")
+        connection = SimpleNamespace(fetch_as_lists=lambda *args, **kwargs: [
+            node("USB\\VID_1234&PID_5678\\SERIAL1", "Fixture"),
+            node("USB\\VID_1234&PID_5678&MI_00\\SERIAL1", "Interface"),
+            node("HID\\VID_1234&PID_5678\\SERIAL1", "HID child"),
+        ])
+        with patch.dict("sys.modules", {"wmi": SimpleNamespace(WMI=lambda: connection)}):
+            devices = USBDeviceManager._enumerate()
+        self.assertEqual(len(devices), 1)
+        device = devices[0]
+        self.assertEqual((device["vid"], device["pid"], device["serial"]), ("1234", "5678", "SERIAL1"))
+        self.assertEqual(device["port"], "N/A")
+        self.assertEqual(device["discovery"], "usb")
+        scanner = _PortScanner(SimpleNamespace(scan=lambda: (devices, [])))
+        with patch("ui.com_port_panel.create_discovered_profile") as create:
+            scanner.run()
+        create.assert_not_called()
+
+    def test_usb_identity_presence_and_duplicate_serial_are_checked(self):
+        device = {
+            "device_id": "USB\\VID_1234&PID_5678\\SERIAL1", "vid": "1234",
+            "pid": "5678", "serial": "SERIAL1",
+        }
+        with patch.object(USBDeviceManager, "list_devices", return_value=[device]):
+            self.assertEqual(refresh_usb_device(device), device)
+            verify_unique_usb_serial(device)
+        with patch.object(USBDeviceManager, "list_devices", return_value=[]):
+            with self.assertRaises(ConnectionError):
+                refresh_usb_device(device)
+        with patch.object(USBDeviceManager, "list_devices", return_value=[device, dict(device, device_id="other")]):
+            with self.assertRaisesRegex(ConnectionError, "ambiguous"):
+                verify_unique_usb_serial(device)
 
 
 class PanelResponsivenessTests(unittest.TestCase):
@@ -149,9 +187,56 @@ class PanelResponsivenessTests(unittest.TestCase):
     def tearDown(self):
         self.release.set()
         self.wait_until(lambda: not self.panel._scan_in_progress)
-        self.panel.stop_monitoring()
+        self.panel.stop_scanning()
         self.panel.deleteLater()
         self.app.processEvents()
+
+    def test_selecting_device_kind_does_not_start_a_scan(self):
+        with patch.object(self.panel.usb_manager, "scan") as scan:
+            self.panel.device_kind.setCurrentText("USB devices")
+            QTest.qWait(50)
+            self.assertTrue(self.panel.device_kind.isEnabled())
+            self.assertFalse(self.panel._scan_in_progress)
+            scan.assert_not_called()
+            self.panel.device_kind.setCurrentText("COM ports")
+            self.assertEqual(self.calls, 0)
+
+    def test_manual_scan_is_not_repeated_automatically(self):
+        self.release.set()
+        self.panel.refresh_btn.click()
+        self.wait_until(lambda: not self.panel._scan_in_progress)
+        self.assertEqual(self.calls, 1)
+        QTest.qWait(2100)
+        self.assertEqual(self.calls, 1)
+
+    def test_switch_during_scan_allows_other_scan_and_discards_old_result(self):
+        usb_started = threading.Event()
+        usb_release = threading.Event()
+        usb = {"port": "N/A", "name": "USB", "vid": "1234", "pid": "5678",
+               "device_id": "USB\\fixture", "selection_key": "USB\\fixture", "discovery": "usb"}
+        def usb_scan():
+            usb_started.set()
+            if not usb_release.wait(3):
+                raise TimeoutError("Test did not release USB scan")
+            return [usb], []
+
+        try:
+            with patch.object(self.panel.usb_manager, "scan", side_effect=usb_scan):
+                self.panel.device_kind.setCurrentText("USB devices")
+                self.panel.refresh_ports()
+                self.wait_until(usb_started.is_set)
+                self.assertTrue(self.panel.device_kind.isEnabled())
+                self.panel.device_kind.setCurrentText("COM ports")
+                self.assertTrue(self.panel.refresh_btn.isEnabled())
+                self.panel.refresh_ports()
+                self.wait_until(self.started.is_set)
+                self.release.set()
+                self.wait_until(lambda: self.panel.current_device().get("port") == "COM6")
+                usb_release.set()
+                self.wait_until(lambda: not self.panel._scan_in_progress)
+                self.assertEqual(self.panel.current_device()["port"], "COM6")
+        finally:
+            usb_release.set()
 
     def test_slow_scan_keeps_heartbeat_and_clicks_responsive(self):
         ticks = []
@@ -168,7 +253,7 @@ class PanelResponsivenessTests(unittest.TestCase):
         )
         try:
             start = time.monotonic()
-            self.panel.start_monitoring()
+            self.panel.refresh_btn.click()
             self.assertLess(time.monotonic() - start, 0.15)
             self.wait_until(self.started.is_set)
             QTest.qWait(250)
@@ -185,10 +270,9 @@ class PanelResponsivenessTests(unittest.TestCase):
             timer.stop()
 
     def test_refresh_requests_do_not_overlap(self):
-        self.panel.start_monitoring()
+        self.panel.refresh_ports()
         self.wait_until(self.started.is_set)
         for _ in range(10):
-            self.panel.poll_ports()
             self.panel.refresh_ports()
         self.assertEqual(self.calls, 1)
         self.assertFalse(self.panel.refresh_btn.isEnabled())
@@ -208,11 +292,23 @@ class PanelResponsivenessTests(unittest.TestCase):
         self.wait_until(lambda: not self.panel._scan_in_progress)
         self.assertEqual(self.panel.current_device()["port"], "COM6")
 
+    def test_switching_away_and_back_discards_stale_scan(self):
+        self.panel.refresh_ports()
+        self.wait_until(self.started.is_set)
+        self.panel.device_kind.setCurrentText("USB devices")
+        self.panel.device_kind.setCurrentText("COM ports")
+        self.assertFalse(self.panel.refresh_btn.isEnabled())
+        self.release.set()
+        self.wait_until(lambda: not self.panel._scan_in_progress)
+        self.assertEqual(self.panel.current_device(), {})
+        self.assertTrue(self.panel.refresh_btn.isEnabled())
+        self.assertIn("click scan", self.panel.status_lbl.text())
+
     def test_stopping_does_not_wait_for_driver_or_apply_late_results(self):
-        self.panel.start_monitoring()
+        self.panel.refresh_ports()
         self.wait_until(self.started.is_set)
         start = time.monotonic()
-        self.panel.stop_monitoring()
+        self.panel.stop_scanning()
         self.assertLess(time.monotonic() - start, 0.1)
         self.release.set()
         self.wait_until(lambda: not self.panel._scan_in_progress)
@@ -237,18 +333,44 @@ class PanelResponsivenessTests(unittest.TestCase):
         self.assertIn("COM7", self.panel.selected_lbl.text())
         self.assertTrue(any("Selected COM port: COM7" in line for line in self.logs))
 
+    def test_usb_selection_is_distinct_from_com_port_and_is_preserved(self):
+        first = {
+            "name": "Fixture", "vid": "1234", "pid": "5678", "serial": "SERIAL1",
+            "port": "N/A", "device_id": "USB\\VID_1234&PID_5678\\SERIAL1",
+            "selection_key": "USB\\VID_1234&PID_5678\\SERIAL1", "discovery": "usb",
+        }
+        second = dict(first, name="Second", device_id="USB\\second", selection_key="USB\\second")
+        with patch.object(self.panel, "refresh_ports"):
+            self.panel.device_kind.setCurrentText("USB devices")
+        self.panel._apply_scan(([first, second], []), True)
+        self.panel.port_combo.setCurrentIndex(1)
+        self.panel._apply_scan(([first, second], []), False)
+        self.assertEqual(self.panel.current_device(), second)
+        self.assertIn("Second", self.panel.selected_lbl.text())
+        self.assertEqual(self.panel.port_combo.toolTip(), "USB\\second")
+
 
 class SidebarLayoutTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def test_window_does_not_scan_at_startup(self):
+        with patch("core.test_runner.TestHistoryDB"), patch("core.test_runner.ReportGenerator"), \
+             patch("core.com_port_manager.COMPortManager.scan", return_value=([], [])) as com_scan, \
+             patch("core.usb_device_manager.USBDeviceManager.scan", return_value=([], [])) as usb_scan:
+            window = MainWindow()
+            try:
+                QTest.qWait(50)
+                com_scan.assert_not_called()
+                usb_scan.assert_not_called()
+            finally:
+                window.close()
+
     def test_sidebar_keeps_test_controls_accessible_on_short_window(self):
         original_style = self.app.styleSheet()
         self.app.setStyleSheet(LIGHT_THEME)
-        with patch("core.test_runner.TestHistoryDB"), patch("core.test_runner.ReportGenerator"), patch(
-            "ui.com_port_panel.COMPortPanel.start_monitoring"
-        ):
+        with patch("core.test_runner.TestHistoryDB"), patch("core.test_runner.ReportGenerator"):
             window = MainWindow()
             try:
                 window.show()
@@ -268,11 +390,29 @@ class SidebarLayoutTests(unittest.TestCase):
                     text_width,
                     max(combo.fontMetrics().horizontalAdvance(combo.itemText(i)) for i in range(combo.count())),
                 )
+                window.test_panel.category.setCurrentText("Security Testing")
+                combo.setCurrentText("USB-21 - Secure Boot Manipulation via USB Recovery Interface")
+                self.app.processEvents()
+                self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)
+                self.assertIn(combo.currentText(), window.test_panel.selection_description.text())
+                window.test_panel.category.setCurrentText("Verification & Validation")
+                self.app.processEvents()
+                with patch.object(window.com_port_panel, "refresh_ports"):
+                    window.com_port_panel.device_kind.setCurrentText("USB devices")
+                usb = {
+                    "name": "Fixture", "vid": "1234", "pid": "5678", "serial": "S",
+                    "port": "N/A", "device_id": "USB\\VID_1234&PID_5678\\" + "A" * 100,
+                    "selection_key": "USB\\VID_1234&PID_5678\\" + "A" * 100,
+                    "discovery": "usb",
+                }
+                window.com_port_panel._apply_scan(([usb], []), True)
+                QTest.qWait(30)
+                self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)
                 description = window.test_panel.suite_description
                 self.assertGreaterEqual(description.height(), description.heightForWidth(description.width()))
                 for widget in (window.test_panel.hardware_checkbox, window.test_panel.suite_description,
                                window.test_panel.view_results_btn, window.test_panel.progress):
-                    with self.subTest(widget=widget):
+                    with self.subTest(widget=type(widget).__name__):
                         scroll.ensureWidgetVisible(widget, 0, 0)
                         self.app.processEvents()
                         position = widget.mapTo(scroll.viewport(), QPoint(0, 0))
@@ -287,9 +427,7 @@ class SidebarLayoutTests(unittest.TestCase):
                 self.app.setStyleSheet(original_style)
 
     def test_embedded_results_and_dashboard_use_real_run_outcomes(self):
-        with patch("core.test_runner.TestHistoryDB"), patch("core.test_runner.ReportGenerator"), patch(
-            "ui.com_port_panel.COMPortPanel.start_monitoring"
-        ):
+        with patch("core.test_runner.TestHistoryDB"), patch("core.test_runner.ReportGenerator"):
             window = MainWindow()
             try:
                 window.show()
@@ -301,6 +439,16 @@ class SidebarLayoutTests(unittest.TestCase):
                 self.assertFalse(window.toolbar.start_btn.isEnabled())
                 device = {"port": "COM6", "name": "Fixture", "authorized": "Yes"}
                 window.com_port_panel._apply_scan(([device], []), True)
+                self.assertTrue(window.toolbar.start_btn.isEnabled())
+                window.test_panel.profile.setCurrentText("Descriptor Validation")
+                self.assertFalse(window.toolbar.start_btn.isEnabled())
+                window.test_panel.category.setCurrentText("Security Testing")
+                self.assertTrue(window.toolbar.start_btn.isEnabled())
+                window.test_panel.profile.setCurrentIndex(3)
+                self.assertFalse(window.toolbar.start_btn.isEnabled())
+                window.test_panel.profile.setCurrentIndex(14)
+                self.assertTrue(window.toolbar.start_btn.isEnabled())
+                window.test_panel.category.setCurrentText("Verification & Validation")
                 self.assertTrue(window.toolbar.start_btn.isEnabled())
                 self.assertEqual(window.dashboard.devices_card.value.text(), "1")
                 self.assertEqual(window.dashboard.failed_card.value.text(), "0")

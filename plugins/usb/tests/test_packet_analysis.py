@@ -353,7 +353,6 @@ class AnalysisUITests(unittest.TestCase):
         with (
             patch("core.test_runner.TestHistoryDB"),
             patch("core.test_runner.ReportGenerator"),
-            patch("ui.com_port_panel.COMPortPanel.start_monitoring"),
         ):
             window = MainWindow()
         self.addCleanup(self.cleanup_window, window)
@@ -456,7 +455,6 @@ class AnalysisUITests(unittest.TestCase):
         with (
             patch("core.test_runner.TestHistoryDB"),
             patch("core.test_runner.ReportGenerator"),
-            patch("ui.com_port_panel.COMPortPanel.start_monitoring"),
         ):
             window = MainWindow()
         self.addCleanup(self.cleanup_window, window)

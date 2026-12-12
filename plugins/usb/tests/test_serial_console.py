@@ -6,7 +6,7 @@ from unittest.mock import Mock, PropertyMock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import serial
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 from PySide6.QtGui import QPalette, QTextCursor
 from PySide6.QtTest import QTest
 
@@ -405,7 +405,8 @@ class SerialConsoleIntegrationTests(unittest.TestCase):
     def test_disconnected_console_preserves_automated_test_path(self):
         self.panel.serial_console = Mock(is_connected=False)
         self.panel.hardware_checkbox.setChecked(True)
-        self.panel.start_test()
+        with patch("ui.test_panel.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
+            self.panel.start_test()
         self.runner.start.assert_called_once()
         self.assertTrue(self.runner.start.call_args.kwargs["use_hardware"])
         self.panel.serial_console.close.assert_called_once()

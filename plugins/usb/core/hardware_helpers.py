@@ -6,6 +6,26 @@ Requires `pyusb` and `pyserial` to be installed when using hardware mode.
 import time
 
 
+def serial_receive(port, baudrate, timeout, read_size):
+    """Read unsolicited serial bytes without transmitting a request."""
+    import serial
+
+    try:
+        if not isinstance(timeout, (int, float)) or not 0 < timeout <= 60:
+            raise ValueError("Serial receive timeout must be greater than 0 and at most 60 seconds.")
+        if type(read_size) is not int or not 1 <= read_size <= 65536:
+            raise ValueError("Serial receive size must be between 1 and 65536 bytes.")
+        with serial.Serial(
+            port=port, baudrate=baudrate, timeout=timeout,
+            bytesize=serial.EIGHTBITS, parity=serial.PARITY_NONE,
+            stopbits=serial.STOPBITS_ONE,
+        ) as connection:
+            first = connection.read(1)
+            return first + connection.read(min(max(0, read_size - 1), connection.in_waiting)), None
+    except (serial.SerialException, OSError, ValueError) as error:
+        return b"", str(error)
+
+
 def modbus_crc(data):
     """Return the Modbus RTU CRC16 for the supplied bytes."""
     crc = 0xFFFF

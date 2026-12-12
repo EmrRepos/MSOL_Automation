@@ -4,6 +4,7 @@ import threading
 import time
 
 from datetime import datetime
+from uuid import uuid4
 
 from core.database import TestHistoryDB
 from core.report_generator import ReportGenerator
@@ -22,6 +23,9 @@ from plugins.cdc_security_review import CDCSecurityReview
 from plugins.hid_attack_surface_review import HIDAttackSurfaceReview
 from plugins.storage_exposure_review import StorageExposureReview
 from plugins.serial_comm_test import SerialCommunicationTest
+from plugins.security_descriptor_evidence import (
+    DescriptorDisclosureEvidence, EnumerationSecurityEvidence, EndpointExposureEvidence,
+)
 from core.test_suite import ApplicableSuite, SUITE_NAME
 
 AUTO_FINISH_DELAY_SECONDS = 10
@@ -71,6 +75,10 @@ class TestRunner:
             "Storage Exposure Review" : StorageExposureReview,
 
             "Serial Communication Validation Test": SerialCommunicationTest,
+
+            DescriptorDisclosureEvidence.name: DescriptorDisclosureEvidence,
+            EnumerationSecurityEvidence.name: EnumerationSecurityEvidence,
+            EndpointExposureEvidence.name: EndpointExposureEvidence,
 
         }
 
@@ -152,6 +160,13 @@ class TestRunner:
 
         def worker():
 
+            started = datetime.now().isoformat(timespec="seconds")
+            check_log = []
+
+            def log_check(message):
+                check_log.append(str(message))
+                logger(message)
+
             logger(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] START TEST: {profile}")
             status = "ERROR"
             try:
@@ -229,17 +244,22 @@ class TestRunner:
                 # Execute Plugin
                 #
 
-                result = plugin.execute(
-                    device,
-                    logger,
-                    use_hardware
-                )
+                check_started = time.monotonic()
+                try:
+                    if profile in ("Reconnect Validation", "Stability Validation"):
+                        result = plugin.execute(
+                            device, log_check, use_hardware,
+                            cancel_event=self._stop_requested, phase_callback=phase_callback,
+                        )
+                    else:
+                        result = plugin.execute(device, log_check, use_hardware)
+                except Exception as error:
+                    log_check(f"[ERROR] {type(error).__name__}: {error}")
+                    result = {"status": "ERROR", "details": [f"{type(error).__name__}: {error}"]}
                 completed_at = time.monotonic()
                 if self._stop_requested.is_set():
-                    status = "CANCELLED"
+                    result["status"] = "CANCELLED"
                     logger("[WARN] Test stopped while the plugin was executing.")
-                    progress_callback(0)
-                    return
 
                 #
                 # Final Progress
@@ -258,7 +278,8 @@ class TestRunner:
 
                     self._stop_requested.wait(0.02)
 
-                progress_callback(100)
+                if result.get("status") != "CANCELLED":
+                    progress_callback(100)
 
                 if phase_callback:
                     phase_callback("Checks complete; saving history and reports.")
@@ -267,86 +288,46 @@ class TestRunner:
                 # Save History
                 #
 
-                self.db.save_result(
-
-                    datetime.now().strftime(
-                        "%Y-%m-%d %H:%M:%S"
-                    ),
-
-                    device.get(
-                        "name",
-                        "Unknown Device"
-                    ),
-
-                    profile,
-
-                    result.get(
-                        "status",
-                        "UNKNOWN"
+                history_errors = []
+                try:
+                    self.db.save_result(
+                        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        device.get("name", "Unknown Device"), profile,
+                        result.get("status", "UNKNOWN"),
                     )
-                )
+                except Exception as error:
+                    history_errors.append(f"History save failed: {error}")
+                    logger(f"[ERROR] {history_errors[-1]}")
 
                 #
                 # Generate Reports
                 #
 
-                try:
-                    report_base = self.reporter.reserve_pair()
-                except OSError as ex:
-                    report_base = None
-                    logger(f"[ERROR] Cannot reserve report filenames: {ex}")
-
-                try:
-                    if report_base is None:
-                        raise OSError("Report filenames could not be reserved.")
-                    report_pdf = self.reporter.export_pdf(
-
-                        device,
-                        profile,
-                        result,
-                        report_base
-                    )
-
-                    logger(
-                        f"[INFO] PDF Report Generated : {report_pdf}"
-                    )
-
-                except Exception as ex:
-
-                    logger(
-                        f"[WARN] PDF Export Failed : {str(ex)}"
-                    )
-                    if report_base is not None:
-                        self.reporter.discard_report(report_base.with_suffix(".pdf"), logger)
-
-                try:
-                    if report_base is None:
-                        raise OSError("Report filenames could not be reserved.")
-                    report_csv = self.reporter.export_csv(
-
-                        device,
-                        profile,
-                        result,
-                        report_base
-                    )
-
-                    logger(
-                        f"[INFO] CSV Report Generated : {report_csv}"
-                    )
-
-                except Exception as ex:
-
-                    logger(
-                        f"[WARN] CSV Export Failed : {str(ex)}"
-                    )
-                    if report_base is not None:
-                        self.reporter.discard_report(report_base.with_suffix(".csv"), logger)
+                report = {
+                    "run_id": uuid4().hex,
+                    "suite": profile,
+                    "started": started,
+                    "finished": datetime.now().isoformat(timespec="seconds"),
+                    "device": dict(device),
+                    "mode": "LIVE HARDWARE + OS METADATA" if use_hardware else "METADATA ONLY (NO LIVE DEVICE I/O)",
+                    "status": "ERROR" if history_errors else result.get("status", "ERROR"),
+                    "report_errors": history_errors,
+                    "results": [{
+                        "profile": profile,
+                        "status": result.get("status", "ERROR"),
+                        "duration": round(completed_at - check_started, 3),
+                        "evidence": "See recorded check details and diagnostic log.",
+                        "details": list(result.get("details", [])),
+                        "log": check_log,
+                    }],
+                }
+                self.reporter.export_suite(report, logger)
 
                 #
                 # Final Status
                 #
 
-                status = result.get("status", "UNKNOWN")
+                status = report["status"]
                 if status == "PASS":
 
                     if pass_callback:

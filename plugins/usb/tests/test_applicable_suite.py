@@ -22,12 +22,13 @@ from core.com_port_manager import COMPortManager
 from core.report_generator import ReportGenerator
 from core.hardware_helpers import read_descriptors
 from plugins.serial_comm_test import SerialCommunicationTest
+from plugins.cdc_test import CDCValidationTest
 from core.serial_evidence import inspect_cdc_driver, match_cdc_driver
 from core.test_runner import TestRunner
 from core.test_suite import (
     ApplicableSuite, STANDARD, STRESS, SUITE_NAME, overall_status, refresh_device,
 )
-from ui.test_panel import TestPanel
+from ui.test_panel import TestPanel, SECURITY_CATEGORY, VALIDATION_CATEGORY
 from ui.suite_results_panel import SuiteResultsPanel
 from ui.report_center import ReportCenter
 
@@ -101,10 +102,22 @@ class SuiteExecutionTests(unittest.TestCase):
         }):
             rows = self.by_name(self.run_suite())
         self.assertEqual(rows["CDC Validation"]["status"], "PASS")
-        self.assertIn("usbser", rows["CDC Validation"]["evidence"])
+        self.assertIn("driver", rows["CDC Validation"]["evidence"])
+        self.plugins["CDC Validation"].return_value.execute.assert_called_once()
+        self.assertTrue(self.plugins["CDC Validation"].return_value.execute.call_args.args[2])
         self.assertEqual(rows["Endpoint Validation"]["status"], "BLOCKED")
 
-    def test_suite_serial_checks_are_skipped_without_port_access_or_commands(self):
+    def test_driver_evidence_without_received_bytes_does_not_pass_cdc(self):
+        self.read.return_value = (False, {"error": "access denied"})
+        self.plugins["CDC Validation"] = CDCValidationTest
+        with patch("core.test_suite.inspect_cdc_driver", return_value={
+            "confirmed": True, "service": "usbser", "details": "CDC driver",
+        }), patch("plugins.cdc_test.hardware_helpers.serial_receive", return_value=(b"", None)):
+            row = self.by_name(self.run_suite())["CDC Validation"]
+        self.assertEqual(row["status"], "BLOCKED")
+        self.assertIn("No unsolicited bytes", " ".join(row["details"]))
+
+    def test_suite_has_no_separate_serial_command_check(self):
         with patch("serial.Serial") as connection:
             rows = self.by_name(self.run_suite())
         self.access.assert_not_called()
@@ -118,7 +131,7 @@ class SuiteExecutionTests(unittest.TestCase):
         self.assertNotIn("serial_exchange", result)
         self.assertNotIn("stress_enabled", result)
 
-    def test_suite_never_attempts_serial_access_even_when_port_would_fail(self):
+    def test_mock_cdc_plugin_does_not_add_separate_serial_check(self):
         self.access.return_value = (False, "open_failed: Access denied")
         rows = self.by_name(self.run_suite())
         self.access.assert_not_called()
@@ -904,7 +917,7 @@ class SuiteRunnerAndUITests(unittest.TestCase):
                 with (
                     patch("core.test_suite.refresh_device", side_effect=lambda device: dict(device)),
                     patch("core.test_suite.hardware_helpers.read_descriptors", return_value=(True, DESCRIPTORS)),
-                    patch("core.test_suite.hardware_helpers.cdc_check", return_value=(True, "port_accessible")),
+                    patch("plugins.cdc_test.hardware_helpers.serial_receive", return_value=(b"\x42", None)),
                     patch("core.database.history_database_path", return_value=Path(folder) / "usb_tests.db"),
                 ):
                     # Pass the injected refresh explicitly because default args are bound at definition time.
@@ -955,9 +968,11 @@ class SuiteRunnerAndUITests(unittest.TestCase):
         panel.set_selected_device(DEVICE)
         panel.profile.setCurrentText(SUITE_NAME)
         panel.hardware_checkbox.setChecked(True)
-        panel.start_test()
+        with patch("ui.test_panel.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
+            panel.start_test()
         self.addCleanup(panel.suite_panel.close)
         self.assertFalse(panel.profile.isEnabled())
+        self.assertFalse(panel.category.isEnabled())
         args = runner.start.call_args
         self.assertEqual(args.args[0], SUITE_NAME)
         self.assertNotIn("include_stress", args.kwargs)
@@ -972,15 +987,16 @@ class SuiteRunnerAndUITests(unittest.TestCase):
         QTest.qWait(10)
         self.assertEqual(panel.suite_panel.table.item(0, 1).text(), "RUNNING")
         self.assertTrue(panel.profile.isEnabled())
+        self.assertTrue(panel.category.isEnabled())
         for name in STANDARD:
-            self.assertEqual(panel.profile.findText(name), -1)
+            self.assertGreaterEqual(panel.profile.findText(name), 0)
         self.assertFalse(hasattr(panel, "stress_checkbox"))
         self.assertEqual(panel.suite_description.text().count("<li>"), 7)
         for name in STANDARD:
             self.assertIn(f"<li>{name}</li>", panel.suite_description.text())
         self.assertNotIn("Seven checks in one run", panel.suite_description.text())
         self.assertNotIn("JSON", panel.suite_description.toolTip())
-        self.assertEqual(panel.profile.count(), 8)
+        self.assertEqual(panel.profile.count(), 12)
         self.assertEqual(panel.suite_panel.windowTitle(), f"{SUITE_NAME} - Live Results")
         panel.profile.setCurrentText("Enumeration Stress Test")
         runner.start.reset_mock()
@@ -990,6 +1006,54 @@ class SuiteRunnerAndUITests(unittest.TestCase):
         with patch("ui.test_panel.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
             panel.start_test()
         self.assertEqual(runner.start.call_args.args[0], "Enumeration Stress Test")
+
+    def test_category_filters_cases_and_guards_unavailable_selections(self):
+        with patch("ui.test_panel.TestRunner") as runner_class:
+            runner = runner_class.return_value
+            runner.running = False
+            panel = TestPanel()
+        self.addCleanup(panel.close)
+        panel.set_selected_device(DEVICE)
+        logs = []
+        panel.log_requested.connect(logs.append)
+
+        for name in STANDARD:
+            panel.profile.setCurrentText(name)
+            self.assertFalse(panel.selection_is_runnable())
+            self.assertIn("within Standard USB Validation", panel.selection_description.text())
+            panel.start_test()
+        runner.start.assert_not_called()
+        self.assertTrue(any("not yet runnable separately" in line for line in logs))
+
+        panel.category.setCurrentText(SECURITY_CATEGORY)
+        self.assertEqual(panel.profile.findText(SUITE_NAME), -1)
+        self.assertEqual(panel.profile.count(), 28)
+        for number in range(1, 26):
+            index = number + 2
+            self.assertTrue(panel.profile.itemText(index).startswith(f"USB-{number:02} - "))
+            panel.profile.setCurrentIndex(index)
+            if number in (12, 13, 14):
+                self.assertTrue(panel.selection_is_runnable())
+                self.assertIn("evidence collection only", panel.selection_description.text())
+            else:
+                self.assertFalse(panel.selection_is_runnable())
+                self.assertIn("Not implemented", panel.selection_description.text())
+                panel.start_test()
+        runner.start.assert_not_called()
+
+        for number in (12, 13, 14):
+            panel.profile.setCurrentIndex(number + 2)
+            panel.start_test()
+            self.assertEqual(runner.start.call_args.args[0], panel.profile.currentText())
+
+        for name in ("CDC Security Review", "HID Attack Surface Review", "Storage Exposure Review"):
+            panel.profile.setCurrentText(name)
+            self.assertTrue(panel.selection_is_runnable())
+            panel.start_test()
+            self.assertEqual(runner.start.call_args.args[0], name)
+        panel.category.setCurrentText(VALIDATION_CATEGORY)
+        self.assertEqual(panel.profile.currentText(), SUITE_NAME)
+        self.assertEqual(panel.profile.findText("CDC Security Review"), -1)
 
     def test_stability_is_separate_and_requires_confirmation(self):
         with patch("ui.test_panel.TestRunner") as runner_class:
@@ -1007,6 +1071,24 @@ class SuiteRunnerAndUITests(unittest.TestCase):
             panel.start_test()
         self.assertEqual(runner.start.call_args.args[0], "Stability Validation")
         self.assertNotIn("suite_update", runner.start.call_args.kwargs)
+
+    def test_non_com_device_only_allows_supported_evidence_workflows(self):
+        with patch("ui.test_panel.TestRunner") as runner_class:
+            runner = runner_class.return_value
+            runner.running = False
+            panel = TestPanel()
+        self.addCleanup(panel.close)
+        panel.set_selected_device(dict(DEVICE, discovery="usb", port="N/A"))
+        self.assertFalse(panel.selection_is_runnable())
+        panel.start_test()
+        runner.start.assert_not_called()
+        panel.category.setCurrentText(SECURITY_CATEGORY)
+        self.assertFalse(panel.selection_is_runnable())
+        self.assertIn("requires a COM port", panel.selection_description.text())
+        panel.profile.setCurrentText("USB-13 - USB Device Enumeration")
+        self.assertTrue(panel.selection_is_runnable())
+        panel.start_test()
+        self.assertEqual(runner.start.call_args.args[0], panel.profile.currentText())
 
     def test_result_panel_updates_same_row_not_duplicates(self):
         panel = SuiteResultsPanel()
