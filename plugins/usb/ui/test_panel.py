@@ -11,9 +11,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Signal, Qt
 from core.test_runner import TestRunner
 from plugins.serial_console import SerialConsole
-from plugins.security_descriptor_evidence import (
-    DescriptorDisclosureEvidence, EnumerationSecurityEvidence, EndpointExposureEvidence,
-)
+from plugins.security_descriptor_evidence import DFUEntryEvidence
 from core.test_suite import SUITE_NAME, STANDARD, STRESS
 from ui.suite_results_panel import SuiteResultsPanel
 from ui.dashboard_panel import DashboardPanel
@@ -22,20 +20,12 @@ from ui.dashboard_panel import DashboardPanel
 VALIDATION_CATEGORY = "Verification & Validation"
 SECURITY_CATEGORY = "Security Testing"
 SECURITY_CASES = (
-    "USB-01 - HID Device Spoofing (BadUSB)",
     "USB-02 - USB Driver Exploitation",
     "USB-03 - Unauthorized Firmware Update",
     "USB-04 - Device Impersonation",
-    "USB-05 - Keystroke Injection Attack",
-    "USB-06 - USB Mass Storage Abuse",
     "USB-07 - Malformed USB Descriptor Injection",
     "USB-08 - USB Protocol Fuzzing",
-    "USB-09 - Data Exfiltration via USB Storage",
-    "USB-10 - Serial Console Access via USB",
     "USB-11 - Unauthorized USB Device Access",
-    "USB-12 - Information Disclosure via USB Descriptors",
-    "USB-13 - USB Device Enumeration",
-    "USB-14 - Excessive Endpoint Exposure",
     "USB-15 - Unauthorized USB Configuration Changes",
     "USB-16 - Privilege Escalation via USB Interface",
     "USB-17 - Authentication Bypass via USB Commands",
@@ -49,9 +39,7 @@ SECURITY_CASES = (
     "USB-25 - Unauthorized DFU Mode Entry",
 )
 SECURITY_EVIDENCE_CASES = {
-    DescriptorDisclosureEvidence.name,
-    EnumerationSecurityEvidence.name,
-    EndpointExposureEvidence.name,
+    DFUEntryEvidence.name,
 }
 
 
@@ -166,7 +154,8 @@ class TestPanel(QGroupBox):
                          "Storage Exposure Review"):
                 self.profile.addItem(name, "available")
             for name in SECURITY_CASES:
-                self.profile.addItem(name, "evidence-only" if name in SECURITY_EVIDENCE_CASES else "not-implemented")
+                availability = "evidence-only" if name in SECURITY_EVIDENCE_CASES else "not-implemented"
+                self.profile.addItem(name, availability)
         self.profile.blockSignals(False)
         self.update_selection()
 
@@ -186,7 +175,7 @@ class TestPanel(QGroupBox):
             description = (
                 f"{self.profile.currentText()}\nRead-only evidence collection only. "
                 "Hardware mode and a verifiable USB serial number are required; "
-                "the security assessment remains blocked without an expected policy."
+                "the security assessment remains blocked because the attack is not verified."
             )
         elif self.selected_device.get("discovery") == "usb" and availability == "available":
             description = "This workflow requires a COM port. Select a COM device to run it."

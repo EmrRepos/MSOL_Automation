@@ -1027,12 +1027,16 @@ class SuiteRunnerAndUITests(unittest.TestCase):
 
         panel.category.setCurrentText(SECURITY_CATEGORY)
         self.assertEqual(panel.profile.findText(SUITE_NAME), -1)
-        self.assertEqual(panel.profile.count(), 28)
+        self.assertEqual(panel.profile.count(), 20)
         for number in range(1, 26):
-            index = number + 2
-            self.assertTrue(panel.profile.itemText(index).startswith(f"USB-{number:02} - "))
+            index = next((i for i in range(panel.profile.count())
+                          if panel.profile.itemText(i).startswith(f"USB-{number:02} - ")), -1)
+            if number in (1, 5, 6, 9, 10, 12, 13, 14):
+                self.assertEqual(index, -1)
+                continue
+            self.assertNotEqual(index, -1)
             panel.profile.setCurrentIndex(index)
-            if number in (12, 13, 14):
+            if number == 25:
                 self.assertTrue(panel.selection_is_runnable())
                 self.assertIn("evidence collection only", panel.selection_description.text())
             else:
@@ -1041,10 +1045,9 @@ class SuiteRunnerAndUITests(unittest.TestCase):
                 panel.start_test()
         runner.start.assert_not_called()
 
-        for number in (12, 13, 14):
-            panel.profile.setCurrentIndex(number + 2)
-            panel.start_test()
-            self.assertEqual(runner.start.call_args.args[0], panel.profile.currentText())
+        panel.profile.setCurrentText("USB-25 - Unauthorized DFU Mode Entry")
+        panel.start_test()
+        self.assertEqual(runner.start.call_args.args[0], panel.profile.currentText())
 
         for name in ("CDC Security Review", "HID Attack Surface Review", "Storage Exposure Review"):
             panel.profile.setCurrentText(name)
@@ -1085,7 +1088,7 @@ class SuiteRunnerAndUITests(unittest.TestCase):
         panel.category.setCurrentText(SECURITY_CATEGORY)
         self.assertFalse(panel.selection_is_runnable())
         self.assertIn("requires a COM port", panel.selection_description.text())
-        panel.profile.setCurrentText("USB-13 - USB Device Enumeration")
+        panel.profile.setCurrentText("USB-25 - Unauthorized DFU Mode Entry")
         self.assertTrue(panel.selection_is_runnable())
         panel.start_test()
         self.assertEqual(runner.start.call_args.args[0], panel.profile.currentText())

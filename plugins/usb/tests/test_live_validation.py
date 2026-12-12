@@ -9,9 +9,7 @@ from core.test_runner import TestRunner
 from plugins.cdc_test import CDCValidationTest
 from plugins.reconnect_test import ReconnectValidationTest
 from plugins.stability_test import StabilityValidationTest
-from plugins.security_descriptor_evidence import (
-    DescriptorDisclosureEvidence, EnumerationSecurityEvidence, EndpointExposureEvidence,
-)
+from plugins.security_descriptor_evidence import DFUEntryEvidence
 
 
 DEVICE = {
@@ -93,32 +91,8 @@ class PassiveCDCTests(unittest.TestCase):
 
 
 class SecurityDescriptorEvidenceTests(unittest.TestCase):
-    def test_selected_device_evidence_is_collected_but_never_certifies_policy(self):
-        descriptors = {
-            "idVendor": "0x1234", "idProduct": "0x5678",
-            "strings": {"serial_number": "device-1", "product": "fixture"},
-            "interfaces_available": True, "interfaces": [{"endpoints": [{}, {}]}],
-        }
-        cases = (
-            (DescriptorDisclosureEvidence, "product"),
-            (EnumerationSecurityEvidence, "0x1234"),
-            (EndpointExposureEvidence, "2 endpoint"),
-        )
-        for plugin, expected in cases:
-            with self.subTest(plugin=plugin), \
-                 patch("plugins.security_descriptor_evidence.refresh_device") as refresh, \
-                 patch("plugins.security_descriptor_evidence.verify_unique_usb_serial") as unique, \
-                 patch("plugins.security_descriptor_evidence.read_descriptors", return_value=(True, descriptors)) as read:
-                result = plugin().execute(DEVICE, Mock(), True)
-                self.assertEqual(result["status"], "BLOCKED")
-                self.assertIn(expected, " ".join(result["details"]))
-                self.assertIn("policy", " ".join(result["details"]))
-                self.assertEqual(refresh.call_count, 2)
-                self.assertEqual(unique.call_count, 2)
-                read.assert_called_once_with("1234", "5678", unittest.mock.ANY, require_unique=True)
-
     def test_no_hardware_or_unverifiable_identity_never_collects_evidence(self):
-        plugin = EnumerationSecurityEvidence()
+        plugin = DFUEntryEvidence()
         with patch("plugins.security_descriptor_evidence.read_descriptors") as read:
             self.assertEqual(plugin.execute(DEVICE, Mock(), False)["status"], "BLOCKED")
             self.assertEqual(plugin.execute(dict(DEVICE, serial="N/A"), Mock(), True)["status"], "BLOCKED")
@@ -142,7 +116,7 @@ class SecurityDescriptorEvidenceTests(unittest.TestCase):
              patch("plugins.security_descriptor_evidence.verify_unique_usb_serial"), \
              patch("plugins.security_descriptor_evidence.read_descriptors",
                    return_value=(True, {"strings": {"serial_number": "device-1"}})):
-            result = EnumerationSecurityEvidence().execute(DEVICE, Mock(), True)
+            result = DFUEntryEvidence().execute(DEVICE, Mock(), True)
         self.assertEqual(result["status"], "BLOCKED")
         self.assertIn("removed", result["details"][0])
 
@@ -152,7 +126,7 @@ class SecurityDescriptorEvidenceTests(unittest.TestCase):
              patch("plugins.security_descriptor_evidence.verify_unique_usb_serial",
                    side_effect=ConnectionError("ambiguous")) as unique, \
              patch("plugins.security_descriptor_evidence.read_descriptors") as read:
-            result = EnumerationSecurityEvidence().execute(device, Mock(), True)
+            result = DFUEntryEvidence().execute(device, Mock(), True)
         self.assertIn("ambiguous", result["details"][0])
         refresh.assert_called_once_with(device)
         unique.assert_called_once_with(device)
@@ -162,6 +136,7 @@ class SecurityDescriptorEvidenceTests(unittest.TestCase):
         descriptors = {
             "idVendor": "0x1234", "idProduct": "0x5678",
             "strings": {"serial_number": "device-1"},
+            "interfaces_available": True, "interfaces": [],
         }
         with patch("core.test_runner.TestHistoryDB"), \
              patch("core.test_runner.ReportGenerator") as reporter, \
@@ -171,15 +146,56 @@ class SecurityDescriptorEvidenceTests(unittest.TestCase):
              patch("plugins.security_descriptor_evidence.read_descriptors", return_value=(True, descriptors)):
             runner = TestRunner()
             finished = Mock()
-            runner.start(EnumerationSecurityEvidence.name, DEVICE, Mock(), Mock(),
+            runner.start(DFUEntryEvidence.name, DEVICE, Mock(), Mock(),
                          use_hardware=True, finished_callback=finished)
             runner.worker_thread.join(10)
         self.assertFalse(runner.running)
         finished.assert_called_once_with("BLOCKED")
         report = reporter.return_value.export_suite.call_args.args[0]
         self.assertEqual(report["status"], "BLOCKED")
-        self.assertIn("0x1234", " ".join(report["results"][0]["details"]))
+        self.assertIn("Observed 0 DFU interface", " ".join(report["results"][0]["details"]))
 
+    def test_interface_evidence_reports_observed_classes_without_claiming_attack(self):
+        descriptors = {
+            "strings": {"serial_number": "device-1"}, "interfaces_available": True,
+            "interfaces": [
+                {"bInterfaceNumber": 1, "bInterfaceClass": 3, "bInterfaceSubClass": 1, "bInterfaceProtocol": 1},
+                {"bInterfaceNumber": 2, "bInterfaceClass": 8, "bInterfaceSubClass": 6, "bInterfaceProtocol": 80},
+                {"bInterfaceNumber": 3, "bInterfaceClass": 254, "bInterfaceSubClass": 1, "bInterfaceProtocol": 2},
+                {"bInterfaceNumber": 4, "bInterfaceClass": 254, "bInterfaceSubClass": 2, "bInterfaceProtocol": 0},
+            ],
+        }
+        cases = (
+            (DFUEntryEvidence, "DFU", "Interface 3"),
+        )
+        for plugin, label, interface in cases:
+            with self.subTest(case=plugin.name), \
+                 patch("plugins.security_descriptor_evidence.refresh_device"), \
+                 patch("plugins.security_descriptor_evidence.verify_unique_usb_serial"), \
+                 patch("plugins.security_descriptor_evidence.read_descriptors", return_value=(True, descriptors)):
+                result = plugin().execute(DEVICE, Mock(), True)
+                self.assertEqual(result["status"], "BLOCKED")
+                details = " ".join(result["details"])
+                self.assertIn(f"Observed 1 {label} interface", details)
+                self.assertIn(interface, details)
+                self.assertIn("attack behavior", details)
+                self.assertNotIn("Interface 4", details)
+
+    def test_unavailable_or_missing_interfaces_do_not_prove_security(self):
+        plugin = DFUEntryEvidence()
+        for available, interfaces, expected in (
+            (False, [], "unavailable"),
+            (True, [], "Observed 0 DFU interface"),
+        ):
+            info = {"strings": {"serial_number": "device-1"},
+                    "interfaces_available": available, "interfaces": interfaces}
+            with self.subTest(available=available), \
+                 patch("plugins.security_descriptor_evidence.refresh_device"), \
+                 patch("plugins.security_descriptor_evidence.verify_unique_usb_serial"), \
+                 patch("plugins.security_descriptor_evidence.read_descriptors", return_value=(True, info)):
+                result = plugin.execute(DEVICE, Mock(), True)
+                self.assertEqual(result["status"], "BLOCKED")
+                self.assertIn(expected, " ".join(result["details"]))
 
 if __name__ == "__main__":
     unittest.main()
