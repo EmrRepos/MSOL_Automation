@@ -7,7 +7,6 @@ PROJECT_AUTHOR = "Kishor Rankhamb"
 def about_text(application: str) -> str:
     lines = [
         application,
-        "MSOL Automation",
         f"Release version: v{RELEASE_VERSION}",
         f"project author: {PROJECT_AUTHOR}",
     ]
