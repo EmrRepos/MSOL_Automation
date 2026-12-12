@@ -11,9 +11,48 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Signal, Qt
 from core.test_runner import TestRunner
 from plugins.serial_console import SerialConsole
+from plugins.security_descriptor_evidence import (
+    DescriptorDisclosureEvidence, EnumerationSecurityEvidence, EndpointExposureEvidence,
+)
 from core.test_suite import SUITE_NAME, STANDARD, STRESS
 from ui.suite_results_panel import SuiteResultsPanel
 from ui.dashboard_panel import DashboardPanel
+
+
+VALIDATION_CATEGORY = "Verification & Validation"
+SECURITY_CATEGORY = "Security Testing"
+SECURITY_CASES = (
+    "USB-01 - HID Device Spoofing (BadUSB)",
+    "USB-02 - USB Driver Exploitation",
+    "USB-03 - Unauthorized Firmware Update",
+    "USB-04 - Device Impersonation",
+    "USB-05 - Keystroke Injection Attack",
+    "USB-06 - USB Mass Storage Abuse",
+    "USB-07 - Malformed USB Descriptor Injection",
+    "USB-08 - USB Protocol Fuzzing",
+    "USB-09 - Data Exfiltration via USB Storage",
+    "USB-10 - Serial Console Access via USB",
+    "USB-11 - Unauthorized USB Device Access",
+    "USB-12 - Information Disclosure via USB Descriptors",
+    "USB-13 - USB Device Enumeration",
+    "USB-14 - Excessive Endpoint Exposure",
+    "USB-15 - Unauthorized USB Configuration Changes",
+    "USB-16 - Privilege Escalation via USB Interface",
+    "USB-17 - Authentication Bypass via USB Commands",
+    "USB-18 - USB-Based Configuration Extraction",
+    "USB-19 - Cryptographic Key Extraction via USB",
+    "USB-20 - Security Control Bypass via USB",
+    "USB-21 - Secure Boot Manipulation via USB Recovery Interface",
+    "USB-22 - Firmware Downgrade Attack via USB",
+    "USB-23 - Runtime Firmware Manipulation via USB",
+    "USB-24 - Persistent Malware Delivery via USB",
+    "USB-25 - Unauthorized DFU Mode Entry",
+)
+SECURITY_EVIDENCE_CASES = {
+    DescriptorDisclosureEvidence.name,
+    EnumerationSecurityEvidence.name,
+    EndpointExposureEvidence.name,
+}
 
 
 class TestPanel(QGroupBox):
@@ -48,23 +87,20 @@ class TestPanel(QGroupBox):
         layout = QVBoxLayout()
         layout.setSpacing(6)
 
-        title = QLabel("Test Profile")
+        category_title = QLabel("2. Select testing category")
+        category_title.setStyleSheet("font-weight: bold;")
+        self.category = QComboBox()
+        self.category.addItems([VALIDATION_CATEGORY, SECURITY_CATEGORY])
+
+        title = QLabel("3. Select test case")
         title.setStyleSheet("font-weight: bold;")
 
         self.profile = QComboBox()
         self.profile.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.profile.setMinimumContentsLength(12)
 
-        self.profile.addItems([
-            SUITE_NAME,
-            "Enumeration Stress Test",
-            "CDC Security Review",
-            "Serial Console",
-            "HID Attack Surface Review",
-            "Storage Exposure Review",
-            "Reconnect Validation",
-            "Stability Validation",
-        ])
+        self.selection_description = QLabel()
+        self.selection_description.setWordWrap(True)
 
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
@@ -90,12 +126,14 @@ class TestPanel(QGroupBox):
             "completion after 10 seconds. "
             "Serial, stress and packet analysis workflows are separate."
         )
-        self.profile.currentTextChanged.connect(
-            lambda text: self.suite_description.setVisible(text == SUITE_NAME)
-        )
+        self.category.currentTextChanged.connect(self.update_category)
+        self.profile.currentIndexChanged.connect(self.update_selection)
 
+        layout.addWidget(category_title)
+        layout.addWidget(self.category)
         layout.addWidget(title)
         layout.addWidget(self.profile)
+        layout.addWidget(self.selection_description)
         layout.addWidget(self.hardware_checkbox)
         layout.addWidget(self.mode_description)
         layout.addWidget(self.suite_description)
@@ -111,12 +149,66 @@ class TestPanel(QGroupBox):
         layout.addStretch()
 
         self.setLayout(layout)
+        self.update_category()
+
+    def update_category(self):
+        self.profile.blockSignals(True)
+        self.profile.clear()
+        if self.category.currentText() == VALIDATION_CATEGORY:
+            self.profile.addItem(SUITE_NAME, "available")
+            for name in STANDARD:
+                self.profile.addItem(name, "suite-only")
+            for name in ("Enumeration Stress Test", "Reconnect Validation",
+                         "Stability Validation", "Serial Console"):
+                self.profile.addItem(name, "available")
+        else:
+            for name in ("CDC Security Review", "HID Attack Surface Review",
+                         "Storage Exposure Review"):
+                self.profile.addItem(name, "available")
+            for name in SECURITY_CASES:
+                self.profile.addItem(name, "evidence-only" if name in SECURITY_EVIDENCE_CASES else "not-implemented")
+        self.profile.blockSignals(False)
+        self.update_selection()
+
+    def selection_is_runnable(self):
+        availability = self.profile.currentData()
+        if self.selected_device.get("discovery") == "usb" and availability != "evidence-only":
+            return False
+        return availability in ("available", "evidence-only")
+
+    def update_selection(self):
+        availability = self.profile.currentData()
+        if availability == "suite-only":
+            description = "Available within Standard USB Validation; not yet runnable separately."
+        elif availability == "not-implemented":
+            description = f"{self.profile.currentText()}\nNot implemented yet. This security case cannot be run."
+        elif availability == "evidence-only":
+            description = (
+                f"{self.profile.currentText()}\nRead-only evidence collection only. "
+                "Hardware mode and a verifiable USB serial number are required; "
+                "the security assessment remains blocked without an expected policy."
+            )
+        elif self.selected_device.get("discovery") == "usb" and availability == "available":
+            description = "This workflow requires a COM port. Select a COM device to run it."
+        elif self.category.currentText() == SECURITY_CATEGORY:
+            description = "Existing security review; enable Hardware mode for supported live checks."
+        elif self.profile.currentText() == "Serial Console":
+            description = "Manual communication tool, not an automated test."
+        else:
+            description = "Select Hardware mode for supported live device checks."
+        self.profile.setToolTip(self.profile.currentText())
+        self.selection_description.setText(description)
+        self.suite_description.setVisible(self.profile.currentText() == SUITE_NAME)
+        self.activity_changed.emit()
 
     def start_test(self):
 
         self.log_message("[INFO] START BUTTON PRESSED")
         if self.suite_active:
             self.log_message("[WARN] Wait for the current suite and its reports to finish.")
+            return
+        if not self.selection_is_runnable():
+            self.log_message(f"[WARN] {self.selection_description.text()}")
             return
         if not self.selected_device:
             self.log_message(
@@ -154,8 +246,31 @@ class TestPanel(QGroupBox):
         if profile in STRESS:
             answer = QMessageBox.question(
                 self, "Run stress profile?",
-                "Repeated live descriptor reads may load the device. Run only in an "
-                "authorized maintenance window. Continue?",
+                ("This test requires 51 manual disconnect/reconnect cycles on the selected COM port. "
+                 "It does not test device load. Watch the phase and event log for each action. Continue?"
+                 if profile == "Stability Validation" else
+                 "Repeated live descriptor reads may load the device. Run only in an "
+                 "authorized maintenance window. Continue?"),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        if profile == "Reconnect Validation":
+            answer = QMessageBox.question(
+                self, "Run reconnect validation?",
+                "This test requires 51 manual disconnect/reconnect cycles on the selected COM port. "
+                "Watch the phase and event log for each action. Continue?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        if suite and self.hardware_checkbox.isChecked():
+            answer = QMessageBox.question(
+                self, "Passive CDC reception",
+                "CDC validation will open the selected serial port and listen for unsolicited data "
+                "without sending a request. Opening a port may change its control lines. Continue?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -169,6 +284,7 @@ class TestPanel(QGroupBox):
             self.show_suite_results()
             self.suite_active = True
             self.update_serial_lock()
+            self.category.setEnabled(False)
             self.profile.setEnabled(False)
             self.hardware_checkbox.setEnabled(False)
 
@@ -218,10 +334,12 @@ class TestPanel(QGroupBox):
     def finish_suite(self, result):
         if self.suite_panel is not None:
             self.suite_panel.finish(result)
+        self.category.setEnabled(True)
         self.profile.setEnabled(True)
         self.hardware_checkbox.setEnabled(True)
         self.suite_active = False
         self.update_serial_lock()
+        self.activity_changed.emit()
 
     def finish_run(self, status):
         self.set_phase(f"Finished: {status}")
@@ -275,3 +393,4 @@ class TestPanel(QGroupBox):
     def set_selected_device(self, device):
 
         self.selected_device = device
+        self.update_selection()

@@ -268,27 +268,25 @@ class ApplicableSuite:
                     row.update(status="SKIPPED", details=["No matching interface in live descriptors."])
                     return
                 device = dict(device, usb_class=class_names[name])
-                row["evidence"] = "Live interface descriptors + fresh OS port metadata; no serial open/probe"
+                row["evidence"] = "Live interface descriptors + fresh OS port metadata"
             elif hardware:
                 if name == "CDC Validation":
                     driver = inspect_cdc_driver(device)
                     row["driver_evidence"] = driver
                     if driver["confirmed"]:
-                        row.update(
-                            status="PASS",
-                            evidence=f"Fresh exact-port Windows CDC driver evidence: {driver.get('service', '')}",
-                            details=[driver["details"]],
-                        )
+                        device = dict(device, usb_class="CDC")
+                        row["evidence"] = "Exact-port CDC driver evidence"
+                    else:
+                        row.update(status="BLOCKED", details=[
+                            driver["details"], "Raw interface descriptors also unavailable.",
+                        ])
                         return
-                    row.update(status="BLOCKED", details=[
-                        driver["details"], "Raw interface descriptors also unavailable.",
-                    ])
                 else:
                     row.update(status="BLOCKED", details=[
                         "OS class label alone does not verify presence/absence of this USB interface; "
                         "live descriptors unavailable. CDC evidence does not rule out composite HID/storage interfaces."
                     ])
-                return
+                    return
             elif device.get("usb_class") != class_names[name]:
                 row.update(
                     status="BLOCKED" if device.get("usb_class") in ("Unknown", "Vendor Specific", "Composite", "N/A", None) else "SKIPPED",
@@ -296,10 +294,12 @@ class ApplicableSuite:
                 )
                 return
         # Common plugins here validate metadata; hardware evidence is appended explicitly.
-        outcome = self.plugins[name]().execute(device, log, False)
+        outcome = self.plugins[name]().execute(device, log, hardware if name == "CDC Validation" else False)
         if outcome.get("status") not in ("PASS", "FAIL", "ERROR", "BLOCKED", "CANCELLED"):
             raise ValueError(f"Invalid plugin result: {outcome}")
         row.update(status=outcome["status"], details=list(outcome.get("details", [])))
+        if name == "CDC Validation":
+            row["evidence"] += " + passive serial observation" if hardware else " (no live serial data)"
         if name == "Descriptor Validation" and hardware:
             row["evidence"] = "Live USB descriptors + fresh OS identity + selected-device metadata"
             row["descriptor_snapshot"] = deepcopy(descriptors)
