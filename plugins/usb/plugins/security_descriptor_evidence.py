@@ -47,7 +47,7 @@ class DescriptorSecurityEvidence(TestPlugin):
             logger(line)
         details = self.observations(info)
         details.append(
-            "Security assessment blocked: the expected authorization and exposure policy has not been supplied."
+            "Security assessment blocked: attack behavior and the expected security policy have not been verified."
         )
         for detail in details:
             logger(f"[INFO] {detail}")
@@ -59,36 +59,41 @@ class DescriptorSecurityEvidence(TestPlugin):
         return {"status": "BLOCKED", "passed": 0, "total": 1, "details": [reason]}
 
 
-class DescriptorDisclosureEvidence(DescriptorSecurityEvidence):
-    name = "USB-12 - Information Disclosure via USB Descriptors"
-
-    def observations(self, info):
-        fields = sorted(info.get("strings", {}))
-        return [
-            "Observed USB string descriptor fields: " + (", ".join(fields) if fields else "none"),
-            "Observed string values are recorded in the diagnostic log; missing fields are not proof of absence.",
-        ]
-
-
-class EnumerationSecurityEvidence(DescriptorSecurityEvidence):
-    name = "USB-13 - USB Device Enumeration"
-
-    def observations(self, info):
-        return [
-            f"Selected USB device enumerated: VID {info.get('idVendor')}, PID {info.get('idProduct')}.",
-            "Enumeration confirms exposure to this host, not whether the host was authorized.",
-        ]
-
-
-class EndpointExposureEvidence(DescriptorSecurityEvidence):
-    name = "USB-14 - Excessive Endpoint Exposure"
+class InterfaceSecurityEvidence(DescriptorSecurityEvidence):
+    interface_class = None
+    interface_subclass = None
+    interface_label = ""
+    limitation = ""
 
     def observations(self, info):
         if not info.get("interfaces_available"):
-            return ["Interface descriptors were unavailable; endpoint exposure could not be assessed."]
-        interfaces = info.get("interfaces", [])
-        endpoints = sum(len(interface.get("endpoints", [])) for interface in interfaces)
-        return [
-            f"Observed {len(interfaces)} interface descriptor(s) and {endpoints} endpoint descriptor(s).",
-            "Endpoint enumeration may be incomplete; a count alone does not establish excessive exposure.",
+            return [f"Interface descriptors unavailable; {self.interface_label} exposure could not be assessed.",
+                    self.limitation]
+        matches = [
+            interface for interface in info.get("interfaces", [])
+            if interface.get("bInterfaceClass") == self.interface_class
+            and (self.interface_subclass is None
+                 or interface.get("bInterfaceSubClass") == self.interface_subclass)
         ]
+        details = [
+            f"Observed {len(matches)} {self.interface_label} interface descriptor(s) in the active configuration."
+        ]
+        details.extend(
+            f"Interface {interface.get('bInterfaceNumber')}: "
+            f"subclass {interface.get('bInterfaceSubClass')}, "
+            f"protocol {interface.get('bInterfaceProtocol')}."
+            for interface in matches
+        )
+        details.extend([
+            "Other configurations and alternate settings may not be represented; absence is not proof of no exposure.",
+            self.limitation,
+        ])
+        return details
+
+
+class DFUEntryEvidence(InterfaceSecurityEvidence):
+    name = "USB-25 - Unauthorized DFU Mode Entry"
+    interface_class = 0xFE
+    interface_subclass = 0x01
+    interface_label = "DFU"
+    limitation = "A DFU interface does not prove that DFU entry or firmware updates are authorized or unauthorized."

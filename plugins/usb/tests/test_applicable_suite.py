@@ -1027,12 +1027,19 @@ class SuiteRunnerAndUITests(unittest.TestCase):
 
         panel.category.setCurrentText(SECURITY_CATEGORY)
         self.assertEqual(panel.profile.findText(SUITE_NAME), -1)
-        self.assertEqual(panel.profile.count(), 28)
+        self.assertEqual(panel.profile.count(), 20)
         for number in range(1, 26):
-            index = number + 2
-            self.assertTrue(panel.profile.itemText(index).startswith(f"USB-{number:02} - "))
+            index = next((i for i in range(panel.profile.count())
+                          if panel.profile.itemText(i).startswith(f"USB-{number:02} - ")), -1)
+            if number in (1, 5, 6, 9, 10, 12, 13, 14):
+                self.assertEqual(index, -1)
+                continue
+            self.assertNotEqual(index, -1)
             panel.profile.setCurrentIndex(index)
-            if number in (12, 13, 14):
+            if number == 8:
+                self.assertTrue(panel.selection_is_runnable())
+                self.assertIn("100 malformed", panel.selection_description.text())
+            elif number == 25:
                 self.assertTrue(panel.selection_is_runnable())
                 self.assertIn("evidence collection only", panel.selection_description.text())
             else:
@@ -1041,10 +1048,9 @@ class SuiteRunnerAndUITests(unittest.TestCase):
                 panel.start_test()
         runner.start.assert_not_called()
 
-        for number in (12, 13, 14):
-            panel.profile.setCurrentIndex(number + 2)
-            panel.start_test()
-            self.assertEqual(runner.start.call_args.args[0], panel.profile.currentText())
+        panel.profile.setCurrentText("USB-25 - Unauthorized DFU Mode Entry")
+        panel.start_test()
+        self.assertEqual(runner.start.call_args.args[0], panel.profile.currentText())
 
         for name in ("CDC Security Review", "HID Attack Surface Review", "Storage Exposure Review"):
             panel.profile.setCurrentText(name)
@@ -1054,6 +1060,25 @@ class SuiteRunnerAndUITests(unittest.TestCase):
         panel.category.setCurrentText(VALIDATION_CATEGORY)
         self.assertEqual(panel.profile.currentText(), SUITE_NAME)
         self.assertEqual(panel.profile.findText("CDC Security Review"), -1)
+
+    def test_usb_fuzzing_requires_explicit_hardware_confirmation(self):
+        with patch("ui.test_panel.TestRunner") as runner_class:
+            runner = runner_class.return_value
+            runner.running = False
+            panel = TestPanel()
+        self.addCleanup(panel.close)
+        panel.set_selected_device(dict(DEVICE, discovery="usb", port="N/A"))
+        panel.category.setCurrentText(SECURITY_CATEGORY)
+        panel.profile.setCurrentText("USB-08 - USB Protocol Fuzzing")
+        self.assertTrue(panel.selection_is_runnable())
+        panel.hardware_checkbox.setChecked(True)
+        with patch("ui.test_panel.QMessageBox.question", return_value=QMessageBox.StandardButton.No):
+            panel.start_test()
+        runner.start.assert_not_called()
+        with patch("ui.test_panel.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
+            panel.start_test()
+        self.assertEqual(runner.start.call_args.args[0], panel.profile.currentText())
+        self.assertTrue(runner.start.call_args.kwargs["use_hardware"])
 
     def test_stability_is_separate_and_requires_confirmation(self):
         with patch("ui.test_panel.TestRunner") as runner_class:
@@ -1085,7 +1110,7 @@ class SuiteRunnerAndUITests(unittest.TestCase):
         panel.category.setCurrentText(SECURITY_CATEGORY)
         self.assertFalse(panel.selection_is_runnable())
         self.assertIn("requires a COM port", panel.selection_description.text())
-        panel.profile.setCurrentText("USB-13 - USB Device Enumeration")
+        panel.profile.setCurrentText("USB-25 - Unauthorized DFU Mode Entry")
         self.assertTrue(panel.selection_is_runnable())
         panel.start_test()
         self.assertEqual(runner.start.call_args.args[0], panel.profile.currentText())

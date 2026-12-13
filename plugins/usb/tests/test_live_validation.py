@@ -1,5 +1,7 @@
 import threading
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -9,9 +11,8 @@ from core.test_runner import TestRunner
 from plugins.cdc_test import CDCValidationTest
 from plugins.reconnect_test import ReconnectValidationTest
 from plugins.stability_test import StabilityValidationTest
-from plugins.security_descriptor_evidence import (
-    DescriptorDisclosureEvidence, EnumerationSecurityEvidence, EndpointExposureEvidence,
-)
+from plugins.security_descriptor_evidence import DFUEntryEvidence
+from plugins.usb_protocol_fuzzing import USBProtocolFuzzing
 
 
 DEVICE = {
@@ -93,32 +94,8 @@ class PassiveCDCTests(unittest.TestCase):
 
 
 class SecurityDescriptorEvidenceTests(unittest.TestCase):
-    def test_selected_device_evidence_is_collected_but_never_certifies_policy(self):
-        descriptors = {
-            "idVendor": "0x1234", "idProduct": "0x5678",
-            "strings": {"serial_number": "device-1", "product": "fixture"},
-            "interfaces_available": True, "interfaces": [{"endpoints": [{}, {}]}],
-        }
-        cases = (
-            (DescriptorDisclosureEvidence, "product"),
-            (EnumerationSecurityEvidence, "0x1234"),
-            (EndpointExposureEvidence, "2 endpoint"),
-        )
-        for plugin, expected in cases:
-            with self.subTest(plugin=plugin), \
-                 patch("plugins.security_descriptor_evidence.refresh_device") as refresh, \
-                 patch("plugins.security_descriptor_evidence.verify_unique_usb_serial") as unique, \
-                 patch("plugins.security_descriptor_evidence.read_descriptors", return_value=(True, descriptors)) as read:
-                result = plugin().execute(DEVICE, Mock(), True)
-                self.assertEqual(result["status"], "BLOCKED")
-                self.assertIn(expected, " ".join(result["details"]))
-                self.assertIn("policy", " ".join(result["details"]))
-                self.assertEqual(refresh.call_count, 2)
-                self.assertEqual(unique.call_count, 2)
-                read.assert_called_once_with("1234", "5678", unittest.mock.ANY, require_unique=True)
-
     def test_no_hardware_or_unverifiable_identity_never_collects_evidence(self):
-        plugin = EnumerationSecurityEvidence()
+        plugin = DFUEntryEvidence()
         with patch("plugins.security_descriptor_evidence.read_descriptors") as read:
             self.assertEqual(plugin.execute(DEVICE, Mock(), False)["status"], "BLOCKED")
             self.assertEqual(plugin.execute(dict(DEVICE, serial="N/A"), Mock(), True)["status"], "BLOCKED")
@@ -142,7 +119,7 @@ class SecurityDescriptorEvidenceTests(unittest.TestCase):
              patch("plugins.security_descriptor_evidence.verify_unique_usb_serial"), \
              patch("plugins.security_descriptor_evidence.read_descriptors",
                    return_value=(True, {"strings": {"serial_number": "device-1"}})):
-            result = EnumerationSecurityEvidence().execute(DEVICE, Mock(), True)
+            result = DFUEntryEvidence().execute(DEVICE, Mock(), True)
         self.assertEqual(result["status"], "BLOCKED")
         self.assertIn("removed", result["details"][0])
 
@@ -152,7 +129,7 @@ class SecurityDescriptorEvidenceTests(unittest.TestCase):
              patch("plugins.security_descriptor_evidence.verify_unique_usb_serial",
                    side_effect=ConnectionError("ambiguous")) as unique, \
              patch("plugins.security_descriptor_evidence.read_descriptors") as read:
-            result = EnumerationSecurityEvidence().execute(device, Mock(), True)
+            result = DFUEntryEvidence().execute(device, Mock(), True)
         self.assertIn("ambiguous", result["details"][0])
         refresh.assert_called_once_with(device)
         unique.assert_called_once_with(device)
@@ -162,6 +139,7 @@ class SecurityDescriptorEvidenceTests(unittest.TestCase):
         descriptors = {
             "idVendor": "0x1234", "idProduct": "0x5678",
             "strings": {"serial_number": "device-1"},
+            "interfaces_available": True, "interfaces": [],
         }
         with patch("core.test_runner.TestHistoryDB"), \
              patch("core.test_runner.ReportGenerator") as reporter, \
@@ -171,14 +149,168 @@ class SecurityDescriptorEvidenceTests(unittest.TestCase):
              patch("plugins.security_descriptor_evidence.read_descriptors", return_value=(True, descriptors)):
             runner = TestRunner()
             finished = Mock()
-            runner.start(EnumerationSecurityEvidence.name, DEVICE, Mock(), Mock(),
+            runner.start(DFUEntryEvidence.name, DEVICE, Mock(), Mock(),
                          use_hardware=True, finished_callback=finished)
             runner.worker_thread.join(10)
         self.assertFalse(runner.running)
         finished.assert_called_once_with("BLOCKED")
         report = reporter.return_value.export_suite.call_args.args[0]
         self.assertEqual(report["status"], "BLOCKED")
-        self.assertIn("0x1234", " ".join(report["results"][0]["details"]))
+        self.assertIn("Observed 0 DFU interface", " ".join(report["results"][0]["details"]))
+
+    def test_interface_evidence_reports_observed_classes_without_claiming_attack(self):
+        descriptors = {
+            "strings": {"serial_number": "device-1"}, "interfaces_available": True,
+            "interfaces": [
+                {"bInterfaceNumber": 1, "bInterfaceClass": 3, "bInterfaceSubClass": 1, "bInterfaceProtocol": 1},
+                {"bInterfaceNumber": 2, "bInterfaceClass": 8, "bInterfaceSubClass": 6, "bInterfaceProtocol": 80},
+                {"bInterfaceNumber": 3, "bInterfaceClass": 254, "bInterfaceSubClass": 1, "bInterfaceProtocol": 2},
+                {"bInterfaceNumber": 4, "bInterfaceClass": 254, "bInterfaceSubClass": 2, "bInterfaceProtocol": 0},
+            ],
+        }
+        cases = (
+            (DFUEntryEvidence, "DFU", "Interface 3"),
+        )
+        for plugin, label, interface in cases:
+            with self.subTest(case=plugin.name), \
+                 patch("plugins.security_descriptor_evidence.refresh_device"), \
+                 patch("plugins.security_descriptor_evidence.verify_unique_usb_serial"), \
+                 patch("plugins.security_descriptor_evidence.read_descriptors", return_value=(True, descriptors)):
+                result = plugin().execute(DEVICE, Mock(), True)
+                self.assertEqual(result["status"], "BLOCKED")
+                details = " ".join(result["details"])
+                self.assertIn(f"Observed 1 {label} interface", details)
+                self.assertIn(interface, details)
+                self.assertIn("attack behavior", details)
+                self.assertNotIn("Interface 4", details)
+
+    def test_unavailable_or_missing_interfaces_do_not_prove_security(self):
+        plugin = DFUEntryEvidence()
+        for available, interfaces, expected in (
+            (False, [], "unavailable"),
+            (True, [], "Observed 0 DFU interface"),
+        ):
+            info = {"strings": {"serial_number": "device-1"},
+                    "interfaces_available": available, "interfaces": interfaces}
+            with self.subTest(available=available), \
+                 patch("plugins.security_descriptor_evidence.refresh_device"), \
+                 patch("plugins.security_descriptor_evidence.verify_unique_usb_serial"), \
+                 patch("plugins.security_descriptor_evidence.read_descriptors", return_value=(True, info)):
+                result = plugin.execute(DEVICE, Mock(), True)
+                self.assertEqual(result["status"], "BLOCKED")
+                self.assertIn(expected, " ".join(result["details"]))
+
+
+class USBProtocolFuzzingTests(unittest.TestCase):
+    def setUp(self):
+        import usb.core
+
+        self.usb_device = Mock(spec=usb.core.Device)
+        self.usb_device.iSerialNumber = 1
+        self.usb_device.ctrl_transfer.return_value = b"\x01\xff"
+        patches = (
+            patch("plugins.usb_protocol_fuzzing.refresh_device"),
+            patch("plugins.usb_protocol_fuzzing.verify_unique_usb_serial"),
+            patch("plugins.usb_protocol_fuzzing.get_usb_backend", return_value=object()),
+            patch("usb.core.find", return_value=[self.usb_device]),
+            patch("usb.util.get_string", return_value="device-1"),
+            patch("usb.util.dispose_resources"),
+        )
+        self.mocks = [p.start() for p in patches]
+        for item in patches:
+            self.addCleanup(item.stop)
+
+    def test_sends_exactly_100_bounded_requests_and_reports_real_responses(self):
+        logger = Mock()
+        phases = []
+        result = USBProtocolFuzzing().execute(DEVICE, logger, True, phase_callback=phases.append)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertEqual(result["total"], 100)
+        self.assertIn("100 responses, 0 reported stalls", " ".join(result["details"]))
+        calls = self.usb_device.ctrl_transfer.call_args_list
+        self.assertEqual(len(calls), 100)
+        self.assertEqual([call.args for call in calls],
+                         [(0x80, 0x06, 0x0100, i + 1, 18) for i in range(100)])
+        self.assertTrue(all(call.kwargs == {"timeout": 1000} for call in calls))
+        self.assertEqual(len(phases), 100)
+        self.assertIn("01 ff", str(logger.call_args_list))
+        self.mocks[-1].assert_called_once_with(self.usb_device)
+
+    def test_stall_is_recorded_but_unexpected_error_stops_immediately(self):
+        import errno
+        import usb.core
+
+        self.usb_device.ctrl_transfer.side_effect = [
+            usb.core.USBError("stalled", errno=errno.EPIPE),
+            usb.core.USBError("device unavailable"),
+        ]
+        result = USBProtocolFuzzing().execute(DEVICE, Mock(), True)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertEqual(result["total"], 2)
+        self.assertEqual(self.usb_device.ctrl_transfer.call_count, 2)
+        self.assertIn("device unavailable", " ".join(result["details"]))
+
+    def test_identity_failures_and_metadata_mode_never_send_requests(self):
+        plugin = USBProtocolFuzzing()
+        self.assertEqual(plugin.execute(DEVICE, Mock(), False)["status"], "BLOCKED")
+        self.assertEqual(plugin.execute(dict(DEVICE, serial="N/A"), Mock(), True)["status"], "BLOCKED")
+        self.mocks[4].return_value = "other-device"
+        self.assertEqual(plugin.execute(DEVICE, Mock(), True)["status"], "BLOCKED")
+        self.usb_device.ctrl_transfer.assert_not_called()
+
+    def test_cancellation_stops_before_next_transfer(self):
+        cancel = threading.Event()
+
+        def transfer(*args, **kwargs):
+            cancel.set()
+            return b""
+
+        self.usb_device.ctrl_transfer.side_effect = transfer
+        result = USBProtocolFuzzing().execute(DEVICE, Mock(), True, cancel_event=cancel)
+        self.assertEqual(result["status"], "CANCELLED")
+        self.assertEqual(result["total"], 1)
+        self.usb_device.ctrl_transfer.assert_called_once()
+
+    def test_identity_loss_stops_without_another_request(self):
+        self.mocks[0].side_effect = [DEVICE, DEVICE, DEVICE, ConnectionError("device removed")]
+        result = USBProtocolFuzzing().execute(DEVICE, Mock(), True)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertEqual(result["total"], 1)
+        self.assertIn("device removed", " ".join(result["details"]))
+        self.usb_device.ctrl_transfer.assert_called_once()
+
+    def test_runner_exports_live_observations(self):
+        from PySide6.QtCore import QBuffer, QByteArray, QIODevice
+        from PySide6.QtPdf import QPdfDocument
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder) / "fuzz-report"
+            with patch("core.test_runner.TestHistoryDB"), \
+                 patch("core.report_generator.ReportGenerator.reserve_pair", return_value=base), \
+                 patch("core.test_runner.AUTO_FINISH_DELAY_SECONDS", 0):
+                runner = TestRunner()
+                finished = Mock()
+                runner.start(USBProtocolFuzzing.name, DEVICE, Mock(), Mock(),
+                             use_hardware=True, finished_callback=finished)
+                runner.worker_thread.join(20)
+            self.assertFalse(runner.running)
+            finished.assert_called_once_with("BLOCKED")
+            pdf_data = QBuffer()
+            pdf_data.setData(QByteArray(base.with_suffix(".pdf").read_bytes()))
+            self.assertTrue(pdf_data.open(QIODevice.OpenModeFlag.ReadOnly))
+            pdf = QPdfDocument()
+            pdf.load(pdf_data)
+            self.assertEqual(pdf.status(), QPdfDocument.Status.Ready)
+            text = "\n".join(pdf.getAllText(page).text() for page in range(pdf.pageCount()))
+            pdf.close()
+            pdf_data.close()
+            self.assertIn("100 responses", text)
+            self.assertIn("01 ff", text)
+            csv_text = base.with_suffix(".csv").read_text(encoding="utf-8")
+            self.assertIn("100 responses", csv_text)
+            self.assertIn("01 ff", csv_text)
 
 
 if __name__ == "__main__":

@@ -51,13 +51,25 @@ the matched profile's serial settings. It sends no commands. Opening the port
 may change serial control lines; silence or inaccessible serial access is BLOCKED.
 Received data does not prove command acceptance.
 
-The Security Testing category lists the 25 spreadsheet cases. USB-12, USB-13
-and USB-14 can collect read-only live descriptor evidence for a selected USB or
-COM device with a unique matching USB serial number. They remain BLOCKED without an
-expected authorization and exposure policy; observations do not constitute a
-security pass. The remaining cases are not implemented and cannot be started.
+The Security Testing category lists 17 spreadsheet cases. USB-01, USB-05, USB-06,
+USB-09, USB-10, USB-12, USB-13 and USB-14 were removed because their current
+evidence overlaps standard validation; the distinct attacks they named have not
+been tested. USB-25 can collect read-only live DFU interface evidence for a
+selected USB or COM device with a unique matching USB serial number. It covers
+only the active configuration and does not enter DFU mode. The assessment remains
+BLOCKED because attack behavior and the expected security policy are not verified.
+USB-08 sends up to 100 standard device GET_DESCRIPTOR requests with invalid
+nonzero wIndex values from 1 through 100, with an 18-byte response limit and
+one-second timeout per request. It requires Hardware mode, confirmation, a unique readable
+USB serial number and a compatible libusb driver. The test stops on cancellation,
+identity loss or a USB error other than a stall. Responses and backend-reported stalls
+are logged; the host or driver may reject a request before it reaches the device.
+the outcome remains BLOCKED because this limited probe cannot establish security or
+comprehensive fuzzing coverage. It can disrupt the device, so use an authorized lab
+device. The remaining spreadsheet cases are not implemented and cannot be started.
 They are distinct from the existing security reviews. Select **USB devices**
-to discover non-COM devices; other workflows still require COM selection.
+to discover non-COM devices; other workflows still require COM selection. Driver
+restrictions or missing/ambiguous identity can prevent collection.
 
 See [One-click applicable device suite](README.md#one-click-applicable-device-suite)
 for prerequisites, cancellation and outcome semantics. Descriptor Robustness

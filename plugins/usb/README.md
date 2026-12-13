@@ -168,9 +168,17 @@ read-only probe does not establish that state-changing commands are accepted. Fo
 experiments, disconnect the automated test and use the Serial Console with
 device-documented commands and framing.
 
-The seven standard validations are grouped under **Standard USB Validation**,
-not duplicated as individual selector entries. Detailed profile documentation is
-available in [TEST_PROFILES.md](TEST_PROFILES.md).
+The seven standard validations are listed individually for visibility but run
+only as part of **Standard USB Validation**. USB-08 sends up to 100 malformed
+standard GET_DESCRIPTOR requests to the selected authorized device after explicit
+confirmation. It can disrupt a device; a compatible USB driver and unique, readable
+USB serial number are required. The report records real responses and stalls, not
+a security pass or comprehensive fuzzing coverage. Security case USB-25 offers
+read-only DFU interface evidence; its assessment remains BLOCKED because attack
+behavior and policy are not tested. Security entries whose current evidence
+overlapped standard validation have been removed; the distinct attacks they
+named have not been tested. The other listed spreadsheet cases are not implemented. See
+[TEST_PROFILES.md](TEST_PROFILES.md) for limitations and device requirements.
 
 ## 6. How to Run
 
