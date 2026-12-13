@@ -50,8 +50,14 @@ def pnp_id(device):
 
 
 DESCRIPTORS = {
+    "idVendor": "0x1234", "idProduct": "0x5678", "bcdUSB": "2.00", "bcdDevice": "1.00",
+    "bDeviceClass": 2, "bDeviceSubClass": 0, "bDeviceProtocol": 0,
+    "speed": 3, "bMaxPacketSize0": 64, "bNumConfigurations": 1,
+    "config": {"bmAttributes": 128, "bNumInterfaces": 1, "bMaxPower": 50},
     "interfaces_available": True,
-    "interfaces": [{"bInterfaceClass": 2, "endpoints": [{"bEndpointAddress": 129}]}],
+    "interfaces": [{"bInterfaceNumber": 0, "bAlternateSetting": 0,
+                    "bInterfaceClass": 2, "bNumEndpoints": 1,
+                    "endpoints": [{"bEndpointAddress": 129, "bmAttributes": 2, "wMaxPacketSize": 512}]}],
 }
 APPROVED = {
     "name": "Documented test fixture (not a real device profile)",
@@ -92,6 +98,35 @@ class SuiteExecutionTests(unittest.TestCase):
 
     def by_name(self, result):
         return {row["profile"]: row for row in result["results"]}
+
+    def test_live_descriptor_compliance(self):
+        for changes, expected in (
+            ({"speed": 4, "bMaxPacketSize0": 9}, "PASS"),
+            ({"speed": None}, "BLOCKED"),
+            ({"bcdDevice": "1.A0"}, "FAIL"),
+            ({"idProduct": "0xabcd"}, "FAIL"),
+            ({"string_indices": {"product": 1}, "strings": {}}, "BLOCKED"),
+            ({"bMaxPacketSize0": 8}, "FAIL"),
+            ({"config": {"bmAttributes": 128, "bNumInterfaces": 2}}, "FAIL"),
+        ):
+            with self.subTest(changes=changes):
+                self.read.return_value = (True, dict(DESCRIPTORS, **changes))
+                row = self.by_name(self.run_suite())["Descriptor Validation"]
+                self.assertEqual(row["status"], expected)
+
+    def test_endpoint_constraints_and_unavailable_evidence(self):
+        for changes, expected in (
+            ({"bNumEndpoints": 2}, "FAIL"),
+            ({"endpoint_error": "read denied"}, "BLOCKED"),
+            ({"endpoints": [], "bNumEndpoints": 0}, "SKIPPED"),
+            ({"endpoints": DESCRIPTORS["interfaces"][0]["endpoints"] * 2, "bNumEndpoints": 2}, "FAIL"),
+            ({"endpoints": [{"bEndpointAddress": 129, "bmAttributes": 2, "wMaxPacketSize": 64}]}, "FAIL"),
+        ):
+            with self.subTest(changes=changes):
+                info = deepcopy(DESCRIPTORS)
+                info["interfaces"][0].update(changes)
+                self.read.return_value = True, info
+                self.assertEqual(self.by_name(self.run_suite())["Endpoint Validation"]["status"], expected)
 
     def test_selected_port_usbser_evidence_can_validate_cdc_without_raw_descriptors(self):
         self.read.return_value = (False, {"error": "access denied"})
@@ -367,6 +402,9 @@ class SuiteExecutionTests(unittest.TestCase):
                     hwid=pnp_id(selected),
                 )
                 self.read.reset_mock()
+                self.read.return_value = True, dict(
+                    DESCRIPTORS, idVendor=hex(port.vid), idProduct=hex(port.pid)
+                )
                 self.access.reset_mock()
                 suite = ApplicableSuite(self.plugins, refresh_device, self.read)
                 with (
