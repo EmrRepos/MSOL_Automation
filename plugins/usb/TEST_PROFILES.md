@@ -58,7 +58,15 @@ been tested. USB-25 can collect read-only live DFU interface evidence for a
 selected USB or COM device with a unique matching USB serial number. It covers
 only the active configuration and does not enter DFU mode. The assessment remains
 BLOCKED because attack behavior and the expected security policy are not verified.
-The other listed spreadsheet cases are not implemented and cannot be started.
+USB-08 sends up to 100 standard device GET_DESCRIPTOR requests with invalid
+nonzero wIndex values from 1 through 100, with an 18-byte response limit and
+one-second timeout per request. It requires Hardware mode, confirmation, a unique readable
+USB serial number and a compatible libusb driver. The test stops on cancellation,
+identity loss or a USB error other than a stall. Responses and backend-reported stalls
+are logged; the host or driver may reject a request before it reaches the device.
+the outcome remains BLOCKED because this limited probe cannot establish security or
+comprehensive fuzzing coverage. It can disrupt the device, so use an authorized lab
+device. The remaining spreadsheet cases are not implemented and cannot be started.
 They are distinct from the existing security reviews. Select **USB devices**
 to discover non-COM devices; other workflows still require COM selection. Driver
 restrictions or missing/ambiguous identity can prevent collection.

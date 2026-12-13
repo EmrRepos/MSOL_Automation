@@ -234,6 +234,20 @@ def _format_bcd(value):
     return f"{(raw >> 8) & 0xFF}.{(raw >> 4) & 0x0F}{raw & 0x0F}"
 
 
+def get_usb_backend():
+    import usb.backend.libusb1
+
+    try:
+        import libusb_package
+    except ImportError:
+        libusb_package = None
+    if libusb_package is not None:
+        backend = usb.backend.libusb1.get_backend(find_library=libusb_package.find_library)
+        if backend is not None:
+            return backend
+    return usb.backend.libusb1.get_backend()
+
+
 def read_descriptors(vid, pid, logger, require_unique=False):
     try:
         import usb.core
@@ -244,21 +258,7 @@ def read_descriptors(vid, pid, logger, require_unique=False):
 
     dev = None
     try:
-        backend = None
-        try:
-            import libusb_package
-            import usb.backend.libusb1
-
-            backend = usb.backend.libusb1.get_backend(
-                find_library=libusb_package.find_library
-            )
-        except ImportError:
-            pass
-
-        if backend is None:
-            import usb.backend.libusb1
-
-            backend = usb.backend.libusb1.get_backend()
+        backend = get_usb_backend()
 
         if backend is None:
             logger(

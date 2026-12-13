@@ -12,6 +12,7 @@ from PySide6.QtCore import Signal, Qt
 from core.test_runner import TestRunner
 from plugins.serial_console import SerialConsole
 from plugins.security_descriptor_evidence import DFUEntryEvidence
+from plugins.usb_protocol_fuzzing import USBProtocolFuzzing
 from core.test_suite import SUITE_NAME, STANDARD, STRESS
 from ui.suite_results_panel import SuiteResultsPanel
 from ui.dashboard_panel import DashboardPanel
@@ -154,16 +155,19 @@ class TestPanel(QGroupBox):
                          "Storage Exposure Review"):
                 self.profile.addItem(name, "available")
             for name in SECURITY_CASES:
-                availability = "evidence-only" if name in SECURITY_EVIDENCE_CASES else "not-implemented"
+                if name == USBProtocolFuzzing.name:
+                    availability = "active-fuzzing"
+                else:
+                    availability = "evidence-only" if name in SECURITY_EVIDENCE_CASES else "not-implemented"
                 self.profile.addItem(name, availability)
         self.profile.blockSignals(False)
         self.update_selection()
 
     def selection_is_runnable(self):
         availability = self.profile.currentData()
-        if self.selected_device.get("discovery") == "usb" and availability != "evidence-only":
+        if self.selected_device.get("discovery") == "usb" and availability not in ("evidence-only", "active-fuzzing"):
             return False
-        return availability in ("available", "evidence-only")
+        return availability in ("available", "evidence-only", "active-fuzzing")
 
     def update_selection(self):
         availability = self.profile.currentData()
@@ -176,6 +180,12 @@ class TestPanel(QGroupBox):
                 f"{self.profile.currentText()}\nRead-only evidence collection only. "
                 "Hardware mode and a verifiable USB serial number are required; "
                 "the security assessment remains blocked because the attack is not verified."
+            )
+        elif availability == "active-fuzzing":
+            description = (
+                "Active hardware test: up to 100 malformed standard USB descriptor requests. "
+                "Requires a verifiable USB serial number and a compatible USB driver; "
+                "responses are evidence, not a security pass."
             )
         elif self.selected_device.get("discovery") == "usb" and availability == "available":
             description = "This workflow requires a COM port. Select a COM device to run it."
@@ -232,6 +242,16 @@ class TestPanel(QGroupBox):
             self.serial_console.close()
 
         suite = profile == SUITE_NAME
+        if profile == USBProtocolFuzzing.name and self.hardware_checkbox.isChecked():
+            answer = QMessageBox.question(
+                self, "Run USB protocol fuzzing?",
+                "Up to 100 malformed USB control requests will be sent to the selected device. "
+                "This may disrupt or disconnect it. Use only an authorized lab device. Continue?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
         if profile in STRESS:
             answer = QMessageBox.question(
                 self, "Run stress profile?",

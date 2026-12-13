@@ -24,6 +24,7 @@ from plugins.hid_attack_surface_review import HIDAttackSurfaceReview
 from plugins.storage_exposure_review import StorageExposureReview
 from plugins.serial_comm_test import SerialCommunicationTest
 from plugins.security_descriptor_evidence import DFUEntryEvidence
+from plugins.usb_protocol_fuzzing import USBProtocolFuzzing
 from core.test_suite import ApplicableSuite, SUITE_NAME
 
 AUTO_FINISH_DELAY_SECONDS = 10
@@ -75,6 +76,7 @@ class TestRunner:
             "Serial Communication Validation Test": SerialCommunicationTest,
 
             DFUEntryEvidence.name: DFUEntryEvidence,
+            USBProtocolFuzzing.name: USBProtocolFuzzing,
 
         }
 
@@ -242,7 +244,7 @@ class TestRunner:
 
                 check_started = time.monotonic()
                 try:
-                    if profile in ("Reconnect Validation", "Stability Validation"):
+                    if profile in ("Reconnect Validation", "Stability Validation", USBProtocolFuzzing.name):
                         result = plugin.execute(
                             device, log_check, use_hardware,
                             cancel_event=self._stop_requested, phase_callback=phase_callback,
