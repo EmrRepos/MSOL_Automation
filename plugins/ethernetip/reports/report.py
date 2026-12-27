@@ -79,6 +79,18 @@ class ReportGenerator:
                         'next_action': 'Compare the captured bytes with applicable vendor/ODVA specifications; '
                                        'repeat only on approved isolated hardware and document operational impact.',
                     })
+                elif result['status'] == 'device_unresponsive':
+                    check = next(item for item in live_run['device_checks'] if item['after_case'] == result['id'])
+                    candidates.append({
+                        'test_id': result['id'], 'title': result['title'],
+                        'classification': 'Device stopped responding after a fuzz request; possible availability '
+                                          'impact, not a confirmed vulnerability.',
+                        'expected': 'The device rejects or ignores the request and still answers ListIdentity.',
+                        'actual': result['detail'],
+                        'exchange_indices': result['exchange_indices'] + check['exchange_indices'],
+                        'next_action': 'Inspect the device and network path now: a crash, reboot, filtering or link loss '
+                                       'can look the same. Check device logs, recover it, and reproduce only on isolated hardware.',
+                    })
             candidates.extend({'classification': 'Identity consistency observation requiring developer review',
                                **item} for item in live_run['consistency_observations'])
         return {

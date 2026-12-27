@@ -9,19 +9,17 @@ import webbrowser
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
 if not getattr(sys, 'frozen', False):
     sys.path.append(str(Path(__file__).resolve().parents[2]))
 
 from framework.release_info import about_text
-from modules.discovery import Discovery, Identity, validate_target
+from modules.discovery import Identity, validate_target
 from modules.fuzz_tests import FUZZ_CASES, FuzzTestRunner
 from modules.live_tests import DEFAULT_LIVE_CASES, LiveTestRunner, SelectedTestRunner, coverage_matrix
-from modules.policy import SecurityProfile, evaluate_policy
 from modules.security import REVIEW_STATUSES, SURFACES, SecurityAssessment
-from modules.write_simulation import run_write_simulation
 from modules.write_tests import WRITE_CASES, WriteDenialRunner
 from reports.report import ReportGenerator
 
@@ -31,18 +29,9 @@ STATUS_LABELS = {
     'unsupported': '[!] Unsupported',
     'access_denied': '[!] Access denied',
     'protocol_anomaly': '[!] Protocol anomaly',
+    'device_unresponsive': '[!] Device unresponsive',
     'inconclusive': '[!] Inconclusive',
     'not_run': '[-] Not run',
-}
-
-WORKBOOK_COVERAGE_LABELS = {
-    'partial_live_read_only': 'Partial: baseline',
-    'partial_live_fuzz': 'Partial: fuzz',
-    'requires_device_profile': 'Profile required',
-    'manual_review': 'Manual review',
-    'excluded_active_write': 'Excluded: write',
-    'excluded_isolated_lab': 'Not implemented',
-    'excluded_disruptive': 'Excluded: disruptive',
 }
 
 
@@ -90,18 +79,15 @@ class AssessmentApp:
         self.scope_operator = None
         self.scope_authorized = False
         self.selected = None
-        self.target = tk.StringVar(value='192.0.2.10')
+        self.target = tk.StringVar()
         self.operator = tk.StringVar()
         self.authorized = tk.BooleanVar()
         self.status = tk.StringVar(value='Ready | No network traffic sent')
-        self.scope_text = tk.StringVar(value='Ready - no assessment run yet')
-        self.counts = tk.StringVar()
+        self.scope_text = tk.StringVar()
         self.review_status = tk.StringVar(value=REVIEW_STATUSES[0])
         self.progress_text = tk.StringVar(value='No tests running')
         self.progress_value = tk.IntVar(value=0)
         self.include_evidence = tk.BooleanVar(value=False)
-        self.security_profile: SecurityProfile | None = None
-        self.write_simulation_report: Path | None = None
         self._style()
         self._build()
         self._refresh_catalog()
@@ -126,7 +112,6 @@ class AssessmentApp:
         for name, background, active in (
             ('Primary.TButton', '#075c73', '#03465a'),
             ('Stop.TButton', '#a62323', '#781919'),
-            ('Fuzz.TButton', '#805000', '#5f3b00'),
         ):
             style.configure(name, background=background, foreground='white', padding=(8, 7))
             style.map(name, background=[('disabled', '#d2d7d9'), ('active', active)],
@@ -134,7 +119,6 @@ class AssessmentApp:
         style.configure('Treeview', background='white', fieldbackground='white', rowheight=29)
         style.configure('Treeview.Heading', font=('Segoe UI Semibold', 10), padding=6)
         style.map('Treeview', background=[('selected', '#d2e8e2')], foreground=[('selected', '#133c31')])
-        style.configure('TNotebook.Tab', padding=(12, 3))
 
     def _build(self) -> None:
         shell = ttk.Frame(self.root, padding=12)
@@ -166,9 +150,6 @@ class AssessmentApp:
         self.tools_button = ttk.Menubutton(toolbar, text='More tools')
         self.tools_button.pack(side='left')
         tools = tk.Menu(self.tools_button, tearoff=False)
-        tools.add_command(label='Quick identity check', command=self.start_probe)
-        tools.add_separator()
-        tools.add_command(label='Fuzz tests - isolated lab only', command=self.show_fuzz_selection)
         tools.add_command(label='Live write-denial checks - isolated bench only', command=self.start_write_suite)
         tools.add_command(label='Attack-surface reviews', command=self.show_surface)
         tools.add_separator()
@@ -182,6 +163,9 @@ class AssessmentApp:
         self.evidence_check.pack(anchor='e')
 
         ttk.Label(shell, textvariable=self.scope_text, style='Scope.TLabel', wraplength=760).pack(anchor='w')
+        # Packed before the expanding panes so it is never pushed out of the window.
+        self.status_label = ttk.Label(shell, textvariable=self.status, style='Subtitle.TLabel', wraplength=760)
+        self.status_label.pack(side='bottom', anchor='w', pady=(6, 0))
         panes = ttk.Panedwindow(shell, orient='horizontal')
         panes.pack(fill='both', expand=True)
         self.live_tab = ttk.Frame(panes, padding=10)
@@ -190,15 +174,8 @@ class AssessmentApp:
         panes.add(log_panel, weight=1)
         self.live_tab.columnconfigure(0, weight=1)
         self.live_tab.rowconfigure(0, weight=1)
-        self.test_tabs = ttk.Notebook(self.live_tab)
-        self.test_tabs.grid(row=0, column=0, sticky='nsew')
-        runnable_tab = ttk.Frame(self.test_tabs)
-        workbook_tab = ttk.Frame(self.test_tabs)
-        self.test_tabs.add(runnable_tab, text='Test results')
-        workbook_cases = [item for item in coverage_matrix() if item.get('source')]
-        self.test_tabs.add(workbook_tab, text=f'Coverage reference ({len(workbook_cases)})')
-        self.test_tabs.hide(workbook_tab)
-        self.workbook_tab = workbook_tab
+        runnable_tab = ttk.Frame(self.live_tab)
+        runnable_tab.grid(row=0, column=0, sticky='nsew')
         runnable_tab.columnconfigure(0, weight=1)
         runnable_tab.rowconfigure(1, weight=1)
         live_heading = ttk.Frame(runnable_tab)
@@ -220,12 +197,12 @@ class AssessmentApp:
                                       height=9, selectmode='extended')
         self.live_tree.configure(show='tree headings', displaycolumns=('title', 'status'))
         self.live_tree.heading('#0', text='Select')
-        self.live_tree.column('#0', width=48, minwidth=48, stretch=False, anchor='center')
-        self.live_tree.heading('title', text='Test / coverage area')
+        self.live_tree.column('#0', width=70, minwidth=70, stretch=False, anchor='center')
+        self.live_tree.heading('title', text='Test')
         self.live_tree.heading('progress', text='Run %')
-        self.live_tree.heading('status', text='Execution status')
+        self.live_tree.heading('status', text='Status')
         self.live_tree.column('title', width=165, minwidth=100)
-        self.live_tree.column('progress', width=55, minwidth=50, stretch=False, anchor='center')
+        self.live_tree.column('progress', width=65, minwidth=65, stretch=False, anchor='center')
         self.live_tree.column('status', width=105, minwidth=85, stretch=False)
         self.live_tree.grid(row=1, column=0, sticky='nsew')
         live_scroll = ttk.Scrollbar(runnable_tab, command=self.live_tree.yview)
@@ -234,36 +211,13 @@ class AssessmentApp:
         self.live_tree.tag_configure('observed', foreground='#075c96')
         self.live_tree.tag_configure('inconclusive', foreground='#805000')
         self.live_tree.tag_configure('protocol_anomaly', foreground='#a62323')
+        self.live_tree.tag_configure('device_unresponsive', foreground='#a62323')
         self.live_tree.tag_configure('not_run', foreground='#505d64')
         self.live_tree.tag_configure('running', foreground='#075c73')
         self.live_tree.bind('<Button-1>', self._toggle_checkbox)
         self.live_tree.bind('<<TreeviewSelect>>', self._select_live_test)
         self._render_live()
         self.select_all_runnable()
-
-        workbook_tab.columnconfigure(0, weight=1)
-        workbook_tab.rowconfigure(1, weight=1)
-        ttk.Label(workbook_tab, text='Spreadsheet cases: coverage only; select a case for details.',
-                  style='Subtitle.TLabel', wraplength=350).grid(row=0, column=0, sticky='w', pady=(4, 6))
-        self.workbook_tree = ttk.Treeview(workbook_tab, columns=('case', 'coverage'), show='headings',
-                                         selectmode='browse')
-        self.workbook_tree.heading('case', text='Spreadsheet test case')
-        self.workbook_tree.heading('coverage', text='Coverage')
-        self.workbook_tree.column('case', width=220, minwidth=100)
-        self.workbook_tree.column('coverage', width=150, minwidth=140, stretch=False)
-        self.workbook_tree.grid(row=1, column=0, sticky='nsew')
-        workbook_scroll = ttk.Scrollbar(workbook_tab, command=self.workbook_tree.yview)
-        workbook_scroll.grid(row=1, column=1, sticky='ns')
-        self.workbook_tree.configure(yscrollcommand=workbook_scroll.set)
-        self.workbook_details = ScrolledText(workbook_tab, height=6, width=35, wrap='word',
-                                             font=('Segoe UI', 10), relief='flat')
-        self.workbook_details.grid(row=2, column=0, columnspan=2, sticky='ew', pady=(6, 0))
-        self._set_text(self.workbook_details, 'Select an Excel case to see its coverage and related runnable tests.')
-        for item in workbook_cases:
-            self.workbook_tree.insert('', 'end', iid=item['id'],
-                                      values=(f"{item['id']}  {item['area']}",
-                                              WORKBOOK_COVERAGE_LABELS.get(item['coverage'], item['coverage'])))
-        self.workbook_tree.bind('<<TreeviewSelect>>', self._select_workbook_case)
 
         log_panel.columnconfigure(0, weight=1)
         log_panel.rowconfigure(3, weight=1)
@@ -277,7 +231,7 @@ class AssessmentApp:
         self.inventory = ScrolledText(log_panel, width=35, wrap='word', font=('Consolas', 10),
                                      relief='flat', padx=12, pady=12)
         self.inventory.grid(row=3, column=0, sticky='nsew')
-        self._set_text(self.inventory, 'Ready | No network traffic sent.')
+        self.inventory.configure(state='disabled')
 
         self.surface_window = tk.Toplevel(self.root)
         self.surface_window.title('Attack surface')
@@ -285,26 +239,6 @@ class AssessmentApp:
         self.surface_window.minsize(700, 500)
         self.surface_window.protocol('WM_DELETE_WINDOW', self.surface_window.withdraw)
         self.surface_window.withdraw()
-        self.coverage_window = tk.Toplevel(self.root)
-        self.coverage_window.title('Coverage & manual review')
-        self.coverage_window.geometry('900x600')
-        self.coverage_window.protocol('WM_DELETE_WINDOW', self.coverage_window.withdraw)
-        self.coverage_window.withdraw()
-        ttk.Label(self.coverage_window, text='Coverage and manual-review items below cannot be run directly.',
-                  wraplength=800).pack(anchor='w', padx=10, pady=10)
-        self.coverage_tree = ttk.Treeview(self.coverage_window, columns=('area', 'coverage'), show='headings')
-        self.coverage_tree.heading('area', text='Coverage area')
-        self.coverage_tree.heading('coverage', text='Coverage status')
-        self.coverage_tree.column('area', width=500)
-        self.coverage_tree.column('coverage', width=200)
-        self.coverage_tree.pack(fill='both', expand=True, padx=10)
-        self.coverage_details = ScrolledText(self.coverage_window, height=6, wrap='word')
-        self.coverage_details.pack(fill='x', padx=10, pady=10)
-        self.coverage_tree.bind('<<TreeviewSelect>>', self._select_coverage)
-        for item in coverage_matrix():
-            if item['coverage'] not in ('implemented_live_read_only', 'implemented_live_fuzz'):
-                self.coverage_tree.insert('', 'end', iid=item['id'],
-                                          values=(f"{item['id']}  {item['area']}", item['coverage']))
         surface_tab = ttk.Frame(self.surface_window, padding=10)
         surface_tab.pack(fill='both', expand=True)
         surface_tab.columnconfigure(0, weight=1)
@@ -334,90 +268,13 @@ class AssessmentApp:
         ttk.Label(surface_tab, text='Evidence / rationale').grid(row=3, column=0, sticky='w', pady=(8, 3))
         self.notes = ScrolledText(surface_tab, height=3, wrap='word', font=('Segoe UI', 10), relief='flat')
         self.notes.grid(row=4, column=0, columnspan=2, sticky='ew')
-        self.write_simulation_window = tk.Toplevel(self.root)
-        self.write_simulation_window.title('Write-test simulator - offline only')
-        self.write_simulation_window.geometry('900x650')
-        self.write_simulation_window.protocol('WM_DELETE_WINDOW', self.write_simulation_window.withdraw)
-        self.write_simulation_window.withdraw()
-        ttk.Label(self.write_simulation_window, text='SYNTHETIC ONLY - no device connection or live writes.',
-                  style='Scope.TLabel').pack(anchor='w', padx=12, pady=12)
-        ttk.Label(self.write_simulation_window, text='These fixed examples deliberately include defective behavior. '
-                  'They do not use the target IP, device policy, or current assessment.',
-                  wraplength=760).pack(anchor='w', padx=12)
-        simulation_actions = ttk.Frame(self.write_simulation_window)
-        simulation_actions.pack(fill='x', padx=12, pady=10)
-        ttk.Button(simulation_actions, text='Run offline simulation', command=self.run_offline_write_simulation).pack(
-            side='left')
-        self.open_simulation_button = ttk.Button(
-            simulation_actions, text='Open simulation report', state='disabled',
-            command=lambda: self._open_report(self.write_simulation_report))
-        self.open_simulation_button.pack(side='right')
-        self.write_simulation_log = ScrolledText(self.write_simulation_window, wrap='word', font=('Consolas', 10))
-        self.write_simulation_log.pack(fill='both', expand=True, padx=12, pady=(0, 12))
-        self._set_text(self.write_simulation_log, 'Ready. All simulated values exist only in memory.')
-        ttk.Label(shell, textvariable=self.status, style='Subtitle.TLabel', wraplength=760).pack(anchor='w', pady=(10, 0))
         self.controls = (self.target_entry, self.operator_entry, self.auth_check, self.tools_button,
                          self.check_button, self.open_report_button, self.save_button, self.suite_button,
                          self.select_all_button, self.clear_button, self.evidence_check)
 
-    def show_write_simulation(self) -> None:
-        if not self.busy:
-            self.write_simulation_window.deiconify()
-            self.write_simulation_window.lift()
-
-    def run_offline_write_simulation(self) -> None:
-        if self.busy:
-            return
-        simulation = run_write_simulation()
-        lines = [simulation['notice'], '']
-        for result in simulation['results']:
-            lines.extend([f"{result['id']} - {result['title']}", f"Simulation result: {result['outcome']}",
-                          *result['trace'], ''])
-        self._set_text(self.write_simulation_log, '\n'.join(lines))
-        try:
-            path, number = self._next_report_path('ethernet-ip-write-simulation')
-            ReportGenerator().save_write_simulation(str(path), simulation)
-        except (OSError, ValueError) as exc:
-            messagebox.showerror('Simulation report not saved', str(exc), parent=self.write_simulation_window)
-            return
-        self.write_simulation_report = path
-        self.open_simulation_button.configure(text=f'Open simulation report (#{number})', state='normal')
-
-    def show_fuzz_selection(self) -> None:
-        self.test_tabs.select(0)
-        self.live_tree.see('FUZ-01')
-
-    def show_workbook(self) -> None:
-        self.test_tabs.add(self.workbook_tab)
-        self.test_tabs.select(self.workbook_tab)
-
     def show_surface(self) -> None:
         self.surface_window.deiconify()
         self.surface_window.lift()
-
-    def show_coverage(self) -> None:
-        self.coverage_window.deiconify()
-        self.coverage_window.lift()
-
-    def _select_coverage(self, _event=None) -> None:
-        selected = self.coverage_tree.selection()
-        if selected:
-            item = next(item for item in coverage_matrix() if item['id'] == selected[0])
-            self._set_text(self.coverage_details,
-                           f"{item['id']} - {item['area']}\nCoverage: {item['coverage']}\n{item['limits']}")
-
-    def _select_workbook_case(self, _event=None) -> None:
-        selected = self.workbook_tree.selection()
-        if not selected:
-            return
-        item = next(item for item in coverage_matrix() if item['id'] == selected[0])
-        related = ', '.join(item['related_live_tests']) or 'None'
-        label = WORKBOOK_COVERAGE_LABELS.get(item['coverage'], item['coverage'])
-        self._set_text(self.workbook_details,
-                       f"{item['id']} - {item['area']}\n"
-                       f"Category: {item['category']} | SRS: {item['srs_mapping']}\n"
-                       f"Object: {item['cip_object']}\nCoverage: {label}\n"
-                       f"Related runnable tests: {related}\n{item['limits']}")
 
     def _toggle_checkbox(self, event) -> str | None:
         if self.busy or self.live_tree.identify_region(event.x, event.y) != 'tree':
@@ -473,7 +330,8 @@ class AssessmentApp:
                       STATUS_LABELS.get(status, status))
             tag = ('inconclusive' if status in ('unsupported', 'access_denied') else
                    'running' if status in ('Running', 'Awaiting classification') else
-                   status if status in ('observed', 'inconclusive', 'protocol_anomaly') else 'not_run')
+                   status if status in ('observed', 'inconclusive', 'protocol_anomaly',
+                                                      'device_unresponsive') else 'not_run')
             if self.live_tree.exists(item['id']):
                 self.live_tree.item(item['id'], values=values, tags=(tag,))
             else:
@@ -509,11 +367,6 @@ class AssessmentApp:
                 self.catalog.item(entry['identifier'], values=values)
             else:
                 self.catalog.insert('', 'end', iid=entry['identifier'], values=values)
-        reviews = list(self.assessment.reviews.values())
-        reviewed = sum(review['status'] != 'Not assessed' for review in reviews)
-        findings = sum(review['status'] == 'Finding recorded' for review in reviews)
-        self.counts.set(f'{len(self.identities)} identity items    |    {reviewed} / {len(SURFACES)} areas reviewed'
-                        f'    |    {findings} operator-recorded findings')
 
     def _select_surface(self, _event=None) -> None:
         selection = self.catalog.selection()
@@ -573,9 +426,6 @@ class AssessmentApp:
         return True
 
     def _reset(self, target: str, operator: str, mode: str, outcome: str, authorized: bool = False) -> None:
-        policy_cleared = bool(self.security_profile and self.security_profile.target != target)
-        if policy_cleared:
-            self.security_profile = None
         self.assessment = SecurityAssessment()
         self.identities = []
         self.live_run = None
@@ -603,33 +453,6 @@ class AssessmentApp:
         self.review_status.set('Not assessed')
         self._refresh_catalog()
         self._select_surface()
-
-    def new_assessment(self) -> None:
-        if self.busy:
-            return
-        try:
-            target, operator = self._read_scope()
-        except ValueError as exc:
-            messagebox.showerror('Scope required', str(exc), parent=self.root)
-            return
-        if self._confirm_replace():
-            self._reset(target, operator, 'manual', 'No active probe performed.')
-            self.status.set('New manual assessment | No network traffic sent')
-
-    def load_sample(self) -> None:
-        if self.busy or not self._confirm_replace():
-            return
-        self.security_profile = None
-        self.target.set('192.0.2.10')
-        self.operator.set('SAMPLE / synthetic training dataset')
-        self.authorized.set(False)
-        self._reset(self.target.get(), self.operator.get(), 'sample', 'Synthetic data; no network request sent.')
-        self.identities = [Identity('192.0.2.10', 44818, 1, 0, 14, 0, '1.0', 0,
-                                    '00000000', 'SAMPLE - training controller', 3)]
-        self._refresh_catalog()
-        self._render_inventory()
-        self.status.set('SAMPLE DATA | Not evidence from a real device')
-        self.save_current_report()
 
     def _set_busy(self, busy: bool) -> None:
         self.busy = busy
@@ -818,8 +641,9 @@ class AssessmentApp:
             'Fuzzing can crash a device or affect the physical process. Confirm this exact test is authorized, '
             'the maintenance window and recovery plan are in place, and the target is on an isolated bench. '
             'Encapsulation and session-negative cases require explicit selection. '
-            'Up to 30 requests including session setup and cleanup, '
-            'at least 1 second apart; no retries. Current evidence is replaced.',
+            'Up to 30 requests including session setup, cleanup and device checks, '
+            'at least 1 second apart; no retries. FUZ-05 to FUZ-08 each open a separate connection. '
+            'Current evidence is replaced.',
             parent=self.root,
         ):
             return
@@ -889,7 +713,7 @@ class AssessmentApp:
         if not messagebox.askyesno(
             'Confirm selected tests',
             f'Run {", ".join(case_ids)} against {target}:44818/{transport_label}?\n\n'
-            'The read-only phase runs first, followed by fuzzing only if it completes. '
+            'The read-only phase runs first, followed by fuzzing only if it completes without unexpected replies. '
             f'Up to {request_limit} requests and two sessions; no retries. '
             'UDP discovery, if selected, sends one unicast request to this target only. '
             'Current evidence is replaced.',
@@ -968,41 +792,6 @@ class AssessmentApp:
         if event.widget is self.root:
             self._cancel_poll()
 
-    def start_probe(self) -> None:
-        if self.busy:
-            return
-        try:
-            target, operator = self._read_scope()
-            if not self.authorized.get():
-                raise ValueError('Authorization attestation is required before sending traffic.')
-        except ValueError as exc:
-            messagebox.showerror('Probe blocked', str(exc), parent=self.root)
-            return
-        if not messagebox.askyesno('Confirm authorized ICS request',
-                                  f'Send one ListIdentity request to {target}:44818/TCP?\n\n'
-                                  'Read-only traffic is not risk-free for fragile ICS devices. '
-                                  'Confirm the approved scope, maintenance window and recovery plan. '
-                                  'This replaces the current evidence and reviews.', parent=self.root):
-            return
-        if not self._confirm_replace():
-            return
-        self._reset(target, operator, 'live', 'Probe in progress.', authorized=True)
-        self.request_description = 'ListIdentity (0x0063)'
-        self.observed_at = datetime.now(timezone.utc).isoformat()
-        self._set_busy(True)
-        self.status.set(f'Awaiting {target}:44818 | One request, no retries, 3-second deadline')
-        threading.Thread(target=self._probe_worker, args=(target,), daemon=True).start()
-
-    def _probe_worker(self, target: str) -> None:
-        try:
-            result = Discovery().discover(target)
-        except Exception as exc:
-            self.events.put(('operation_stopped', datetime.now(timezone.utc).isoformat()))
-            self.events.put(('error', str(exc)))
-        else:
-            self.events.put(('operation_stopped', datetime.now(timezone.utc).isoformat()))
-            self.events.put(('success', result))
-
     def _poll(self) -> None:
         self._cancel_poll()
         while True:
@@ -1037,19 +826,13 @@ class AssessmentApp:
                     current = f"No requests sent | {result['stop_reason']}"
                 self._set_progress_summary(current)
                 self._render_live()
-            elif kind == 'success':
-                self.identities = result
-                self.outcome = ('Identity response received.' if result else
-                                'Response contained no identity items; inconclusive.')
-            elif kind == 'suite_error':
+            else:
                 self.outcome = f'Suite failed; inconclusive: {result}'
                 self.progress_text.set(f'{len(self.finished_cases)} / {len(self.progress_cases)} selected tests finished | Run failed')
-            else:
-                self.outcome = f'Probe failed; inconclusive: {result}'
             self.status.set(self.outcome)
             self._refresh_catalog()
             self._render_inventory()
-            if kind in ('suite', 'success', 'suite_error', 'error') and self.scope_target is not None:
+            if self.scope_target is not None:
                 self.report_is_current = False
                 self.save_current_report()
             if self.closing:
@@ -1059,8 +842,6 @@ class AssessmentApp:
 
     def _render_inventory(self) -> None:
         lines = [f'{self.mode.upper()} | {self.scope_target}', self.outcome, '']
-        if self.mode == 'sample':
-            lines.append('SYNTHETIC DATA - not device evidence\n')
         for index, identity in enumerate(self.identities, 1):
             lines.append(f'Identity item {index}')
             for name, value in asdict(identity).items():
@@ -1070,16 +851,6 @@ class AssessmentApp:
             lines.extend([observation['classification'], observation['summary'], observation['limits'], ''])
         if not self.identities:
             lines.append('No identity evidence. This does not establish that the target is secure.')
-        if self.scope_target is None:
-            lines.append('\nSecurity policy: Not assessed - assessment scope is not recorded.')
-        elif not self.security_profile:
-            lines.append('\nSecurity policy: Not assessed - no approved policy supplied.')
-        else:
-            policy = evaluate_policy(self.scope_target, self.mode, self.live_run, self.security_profile)
-            lines.append(f"\nRead-access policy deviations: {policy['policy_violation_count']}")
-            for check in policy['checks']:
-                if check['expected_access'] != 'unspecified':
-                    lines.append(f"{check['test_id']}: {check['status']} - {check['detail']}")
         self._append_log('\n'.join(lines))
 
     def save_review(self) -> None:
@@ -1105,7 +876,7 @@ class AssessmentApp:
         return ReportGenerator().build(target, operator, self.scope_authorized,
                                        self.mode, self.outcome, self.identities, self.assessment, self.observed_at,
                                        live_run=self.live_run, completed_at=self.completed_at,
-                                       request_description=self.request_description, profile=self.security_profile)
+                                       request_description=self.request_description)
 
     def _next_report_path(self, name: str | None = None) -> tuple[Path, int]:
         directory = report_output_directory()
@@ -1132,7 +903,7 @@ class AssessmentApp:
                     self.scope_target, self.scope_operator, self.scope_authorized,
                     self.mode, self.outcome, self.identities, self.assessment, self.observed_at,
                     live_run=self.live_run, completed_at=self.completed_at,
-                    request_description=self.request_description, profile=self.security_profile)
+                    request_description=self.request_description)
             else:
                 report = self.build_report()
         except ValueError as exc:
@@ -1154,33 +925,6 @@ class AssessmentApp:
         self.report_is_current = True
         self.open_report_button.configure(text=f'Open current report (#{number})', state='normal')
         self.status.set(f'Report #{number} saved | {path}')
-        return True
-
-    def export_report(self) -> bool:
-        if self.busy:
-            return False
-        if self._has_unsaved_review():
-            messagebox.showwarning('Unsaved review', 'Save the current review before exporting the report.',
-                                   parent=self.root)
-            return False
-        try:
-            report = self.build_report()
-            directory = Path.cwd() / 'reports' / 'ethernetip'
-            directory.mkdir(parents=True, exist_ok=True)
-        except (OSError, ValueError) as exc:
-            messagebox.showerror('Report not saved', str(exc), parent=self.root)
-            return False
-        path = filedialog.asksaveasfilename(
-            parent=self.root, initialdir=str(directory), defaultextension='.pdf',
-            filetypes=[('PDF report', '*.pdf'), ('JSON report', '*.json')])
-        if not path:
-            return False
-        try:
-            ReportGenerator().save(path, report, include_packet_evidence=self.include_evidence.get())
-        except (OSError, ValueError) as exc:
-            messagebox.showerror('Export failed', str(exc), parent=self.root)
-            return False
-        self.status.set(f'Report exported | {path}')
         return True
 
     def open_current_report(self) -> bool:

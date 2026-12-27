@@ -55,7 +55,7 @@ def _result_label(item: dict) -> str:
     status = item['status']
     if status == 'not_run':
         return 'SKIPPED'
-    if status == 'protocol_anomaly':
+    if status in ('protocol_anomaly', 'device_unresponsive'):
         return 'FAIL'
     if status == 'observed':
         identifier = item['id']
@@ -132,6 +132,7 @@ def save_pdf(path: str, report: dict, *, include_packet_evidence: bool = True) -
             'observed': ('#e4f2e9', '#245b39'),
             'recorded': ('#e5f1f8', '#075c73'),
             'protocol_anomaly': ('#fbe5e5', '#8f1d1d'),
+            'device_unresponsive': ('#fbe5e5', '#8f1d1d'),
             'inconclusive': ('#fff1d6', '#805000'),
             'unsupported': ('#fff1d6', '#805000'),
             'access_denied': ('#fff1d6', '#805000'),

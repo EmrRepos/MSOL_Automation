@@ -40,7 +40,9 @@ class WriteDenialRunner:
         connection = EIPConnection(target, self.timeout)
         session = SessionManager(connection)
         started = time.monotonic()
-        deadline = started + 60.0
+        # Every wait is bounded, so a slow device is never abandoned between a write and its read-back.
+        budget = max(60.0, 1.0 + self.timeout + (1 + 3 * len(WRITE_CASES)) * (self.timeout + 1.0))
+        deadline = started + budget
         last_request = None
         results = [{'id': identifier, 'title': title, 'status': 'not_run', 'detail': 'Not reached.',
                     'exchange_indices': [], 'write_attempted': False, 'readback_verified': False}
@@ -53,7 +55,7 @@ class WriteDenialRunner:
             'outcome': 'completed', 'stop_reason': None,
             'limits': {'max_requests': 11, 'max_sessions': 1, 'max_payload_bytes': 16384,
                        'request_timeout_seconds': self.timeout, 'minimum_request_interval_seconds': 1.0,
-                       'work_budget_seconds': 60, 'cleanup_send_budget_seconds': self.timeout,
+                       'work_budget_seconds': budget, 'cleanup_send_budget_seconds': self.timeout,
                        'automatic_retries': 0},
         }
 
@@ -62,14 +64,10 @@ class WriteDenialRunner:
             if cancel.is_set():
                 raise WriteStopped('Cancelled; no further test requests sent.')
             delay = 0 if last_request is None else max(0.0, 1.0 - (time.monotonic() - last_request))
-            if time.monotonic() + delay >= deadline:
-                raise WriteStopped('60-second work budget reached.')
             if delay and cancel.wait(delay):
                 raise WriteStopped('Cancelled while pacing; no further test requests sent.')
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise WriteStopped('60-second work budget reached.')
-            connection.timeout = min(self.timeout, remaining)
+            if time.monotonic() + self.timeout > deadline:
+                raise WriteStopped(f'{budget:g}-second work budget reached.')
             last_request = time.monotonic()
 
         try:
@@ -142,7 +140,6 @@ class WriteDenialRunner:
                     if session.handle and not connection.broken:
                         if last_request is not None:
                             threading.Event().wait(max(0.0, 1.0 - (time.monotonic() - last_request)))
-                        connection.timeout = self.timeout
                         try:
                             session.close()
                         except (OSError, ValueError) as exc:

@@ -1,12 +1,12 @@
 import hashlib
 import json
-import os
 import tempfile
 import tkinter as tk
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from modules.discovery import Identity
 from ui import AssessmentApp
 
 
@@ -22,9 +22,27 @@ class UITests(unittest.TestCase):
         self.root = tk.Tk()
         self.root.withdraw()
         self.app = AssessmentApp(self.root)
+        self.initial_target = self.app.target.get()
+        self.app.target.set('192.0.2.10')
 
     def tearDown(self):
         self.root.destroy()
+
+    def load_evidence(self):
+        self.app.operator.set('Lab / ticket')
+        self.app._reset('192.0.2.10', 'Lab / ticket', 'live', 'Test fixture; no request sent.', authorized=True)
+        self.app.identities = [Identity('192.0.2.10', 44818, 1, 0, 14, 0, '1.0', 0, '00000000', 'Test fixture', 3)]
+        self.assertTrue(self.app.save_current_report())
+
+    def test_target_starts_empty_and_blocks_a_run(self):
+        self.assertEqual(self.initial_target, '')
+        self.app.target.set('')
+        self.app.operator.set('Lab / ticket')
+        self.app.authorized.set(True)
+        with patch('ui.messagebox.showerror') as error, patch('ui.threading.Thread') as thread:
+            self.app.start_selected()
+        error.assert_called_once()
+        thread.assert_not_called()
 
     def test_help_about_displays_release_information(self):
         from framework.release_info import RELEASE_VERSION
@@ -63,22 +81,6 @@ class UITests(unittest.TestCase):
         self.assertTrue(self.app.current_report_path.is_file())
         self.assertEqual(self.app.live_run['suite'], 'bounded-identity-write-denial-v1')
 
-    def test_offline_write_simulation_preserves_current_device_assessment(self):
-        self.app.load_sample()
-        original_report = self.app.current_report_path
-        identities = list(self.app.identities)
-        with patch('socket.socket') as socket, patch('socket.create_connection') as connect:
-            self.app.run_offline_write_simulation()
-        socket.assert_not_called()
-        connect.assert_not_called()
-        self.assertEqual(self.app.current_report_path, original_report)
-        self.assertEqual(self.app.identities, identities)
-        self.assertEqual(self.app.mode, 'sample')
-        self.assertTrue(self.app.write_simulation_report.is_file())
-        self.assertIn('restoration_failed', self.app.write_simulation_log.get('1.0', 'end'))
-        self.app.run_offline_write_simulation()
-        self.assertEqual(self.app.write_simulation_report.name, 'ethernet-ip-write-simulation_2.pdf')
-
     def test_default_screen_selects_baseline_and_shows_fuzz_unselected(self):
         self.root.deiconify()
         self.root.update()
@@ -94,7 +96,8 @@ class UITests(unittest.TestCase):
         labels = [menu.entrycget(index, 'label') for index in range(menu.index('end') + 1)
                   if menu.type(index) == 'command']
         for removed in ('Load sample', 'Write-test simulator', 'Workbook', 'Coverage', 'New assessment',
-                        'Load optional read-access', 'Clear read-access', 'CIP Security evidence'):
+                        'Load optional read-access', 'Clear read-access', 'CIP Security evidence',
+                        'Quick identity', 'Fuzz tests'):
             self.assertFalse(any(removed.lower() in label.lower() for label in labels))
         self.assertEqual(self.app.suite_button.cget('text'), 'Run')
 
@@ -120,9 +123,9 @@ class UITests(unittest.TestCase):
         result = next(item for item in self.app.live_run['test_results'] if item['id'] == 'FUZ-08')
         self.assertEqual(result['status'], 'observed')
 
-    def test_sample_review_and_report_without_network(self):
+    def test_review_and_report_without_network(self):
         with patch('modules.discovery.socket.create_connection') as connect:
-            self.app.load_sample()
+            self.load_evidence()
             self.app.catalog.selection_set('EIP-01')
             self.app._select_surface()
             self.app.review_status.set('Needs review')
@@ -130,45 +133,19 @@ class UITests(unittest.TestCase):
             self.app.save_review()
             report = self.app.build_report()
             connect.assert_not_called()
-        self.assertEqual(report['scope']['mode'], 'sample')
-        self.assertFalse(report['scope']['authorization_attested'])
+        self.assertEqual(report['scope']['mode'], 'live')
         self.assertEqual(report['attack_surface_reviews'][0]['status'], 'Needs review')
 
-    def test_export_defaults_to_ethernetip_folder_and_allows_custom_path(self):
-        self.app.load_sample()
-        with tempfile.TemporaryDirectory() as directory:
-            previous = os.getcwd()
-            try:
-                os.chdir(directory)
-                custom_path = Path(directory) / 'custom.json'
-                with patch('ui.filedialog.asksaveasfilename', return_value=str(custom_path)) as dialog:
-                    self.app.export_report()
-                self.assertEqual(Path(dialog.call_args.kwargs['initialdir']), Path(directory) / 'reports' / 'ethernetip')
-                self.assertTrue((Path(directory) / 'reports' / 'ethernetip').is_dir())
-                self.assertTrue(custom_path.is_file())
-            finally:
-                os.chdir(previous)
-
-    def test_export_reports_default_directory_creation_failure(self):
-        self.app.load_sample()
-        with patch('ui.Path.mkdir', side_effect=PermissionError('denied')), \
-             patch('ui.messagebox.showerror') as error, \
-             patch('ui.filedialog.asksaveasfilename') as dialog:
-            self.app.export_report()
-        error.assert_called_once()
-        self.assertIn('denied', error.call_args.args[1])
-        dialog.assert_not_called()
-
     def test_changed_scope_cannot_relabel_evidence(self):
-        self.app.load_sample()
+        self.load_evidence()
         self.app.target.set('192.0.2.11')
         with self.assertRaisesRegex(ValueError, 'Scope changed'):
             self.app.build_report()
 
-    def test_unauthorized_probe_never_opens_socket(self):
+    def test_unauthorized_run_never_opens_socket(self):
         self.app.operator.set('Tester / lab ticket')
-        with patch('ui.messagebox.showerror') as error, patch('modules.discovery.socket.create_connection') as connect:
-            self.app.start_probe()
+        with patch('ui.messagebox.showerror') as error, patch('core.connection.socket.create_connection') as connect:
+            self.app.start_selected()
             error.assert_called_once()
             connect.assert_not_called()
 
@@ -183,7 +160,7 @@ class UITests(unittest.TestCase):
             thread.assert_not_called()
 
     def test_connection_check_reports_results_and_preserves_assessment(self):
-        self.app.load_sample()
+        self.load_evidence()
         report = self.app.current_report_path
         identities = list(self.app.identities)
         connection = MagicMock()
@@ -207,27 +184,14 @@ class UITests(unittest.TestCase):
         connection.__exit__.assert_called_once()
 
     def test_changed_target_saves_pending_report_under_original_scope(self):
-        self.app.load_sample()
+        self.load_evidence()
         self.app.report_is_current = False
         self.app.target.set('192.0.2.11')
         self.app.operator.set('New scope')
         with patch('ui.ReportGenerator.save') as save, patch('ui.messagebox.askyesno', return_value=True):
             self.assertTrue(self.app._confirm_replace())
         self.assertEqual(save.call_args.args[1]['scope']['target'], '192.0.2.10')
-        self.assertEqual(save.call_args.args[1]['scope']['operator_and_scope'], 'SAMPLE / synthetic training dataset')
-
-    def test_target_change_clears_old_policy(self):
-        from modules.policy import SecurityProfile
-        self.app.security_profile = SecurityProfile('Policy', '192.0.2.10', 'ref', 'network', {'CIP-01': 'deny'})
-        self.app._reset('192.0.2.11', 'Lab', 'live', 'Starting', authorized=True)
-        self.assertIsNone(self.app.security_profile)
-
-    def test_queued_error_is_inconclusive(self):
-        self.app.events.put(('error', 'timed out'))
-        self.app._poll()
-        self.assertFalse(self.app.busy)
-        self.assertIn('inconclusive', self.app.outcome)
-        self.assertEqual(self.app.assessment.observations(self.app.identities), [])
+        self.assertEqual(save.call_args.args[1]['scope']['operator_and_scope'], 'Lab / ticket')
 
     def test_queued_suite_error_identifies_the_failed_operation(self):
         self.app.events.put(('suite_error', 'unexpected failure'))
@@ -262,16 +226,16 @@ class UITests(unittest.TestCase):
         self.assertEqual(self.app.selected, 'EIP-01')
         self.assertEqual(self.app.notes.get('1.0', 'end').strip(), 'Unsaved evidence')
 
-    def test_live_probe_scope_busy_state_and_success(self):
+    def test_live_run_scope_and_busy_state(self):
         self.app.operator.set('Tester / lab ticket')
         self.app.authorized.set(True)
         with patch('ui.messagebox.askyesno', return_value=True), patch('ui.threading.Thread') as thread:
-            self.app.start_probe()
+            self.app.start_suite()
             self.assertTrue(self.app.busy)
             self.assertEqual(str(self.app.target_entry.cget('state')), 'disabled')
-            self.app.start_probe()
+            self.app.start_suite()
             thread.assert_called_once()
-        self.app.events.put(('success', []))
+        self.app.events.put(('suite_error', 'timed out'))
         self.app._poll()
         self.assertFalse(self.app.busy)
         self.assertIn('inconclusive', self.app.outcome)
@@ -280,19 +244,6 @@ class UITests(unittest.TestCase):
         self.assertEqual(report['scope']['mode'], 'live')
         self.assertTrue(report['scope']['authorization_attested'])
         self.assertIsNotNone(report['scope']['observed_at_utc'])
-
-    def test_probe_worker_records_completion_time_for_report(self):
-        self.app.operator.set('Lab / ticket')
-        self.app.authorized.set(True)
-        with patch('ui.messagebox.askyesno', return_value=True), patch('ui.threading.Thread'):
-            self.app.start_probe()
-        with patch('ui.Discovery.discover', return_value=[]):
-            self.app._probe_worker('192.0.2.10')
-        self.app._poll()
-        scope = self.app.build_report()['scope']
-        self.assertIsNotNone(scope['observed_at_utc'])
-        self.assertIsNotNone(scope['completed_at_utc'])
-        self.assertLessEqual(scope['observed_at_utc'], scope['completed_at_utc'])
 
     def test_failed_suite_reports_its_operation_and_completion_time(self):
         self.app.operator.set('Lab / ticket')
@@ -323,6 +274,10 @@ class UITests(unittest.TestCase):
                                          self.root.winfo_rootx() + self.root.winfo_width())
                     self.assertLessEqual(widget.winfo_rooty() + widget.winfo_height(),
                                          self.root.winfo_rooty() + self.root.winfo_height())
+            self.assertTrue(self.app.status_label.winfo_ismapped())
+            self.assertGreater(self.app.status_label.winfo_height(), 10)
+            self.assertLessEqual(self.app.status_label.winfo_rooty() + self.app.status_label.winfo_height(),
+                                 self.root.winfo_rooty() + self.root.winfo_height())
             self.assertTrue(self.app.progress_bar.winfo_ismapped())
             self.assertGreaterEqual(self.app.progress_bar.winfo_height(), 10)
             self.assertLessEqual(self.app.live_tree.winfo_rootx() + self.app.live_tree.winfo_width(),
@@ -338,16 +293,6 @@ class UITests(unittest.TestCase):
             self.assertTrue(self.app.stop_button.winfo_ismapped())
             self.assertFalse(self.app.suite_button.winfo_ismapped())
             self.app._set_busy(False)
-            self.app.show_workbook()
-            self.root.update()
-            self.assertTrue(self.app.workbook_tree.winfo_ismapped())
-            self.assertGreaterEqual(self.app.workbook_tree.winfo_height(), 100)
-            self.assertLessEqual(self.app.workbook_tree.winfo_rootx() + self.app.workbook_tree.winfo_width(),
-                                 self.app.inventory.winfo_rootx())
-            self.assertLessEqual(self.app.workbook_details.winfo_rooty() + self.app.workbook_details.winfo_height(),
-                                 self.root.winfo_rooty() + self.root.winfo_height())
-            self.app.test_tabs.select(0)
-            self.root.update()
         self.app.show_surface()
         self.root.update()
         self.assertTrue(self.app.catalog.winfo_ismapped())
@@ -463,7 +408,6 @@ class UITests(unittest.TestCase):
         self.assertTrue(save.call_args.kwargs['include_packet_evidence'])
 
     def test_selected_fuzz_case_requires_separate_confirmation(self):
-        self.app.show_fuzz_selection()
         self.app.operator.set('Lab / ticket')
         self.app.authorized.set(True)
         self.app.live_tree.selection_set('FUZ-02')
@@ -579,25 +523,24 @@ class UITests(unittest.TestCase):
         self.assertEqual(self.app.live_tree.item('FUZ-03', 'values')[1], '0%')
 
     def test_replacement_confirmation_preserves_or_replaces_saved_evidence(self):
-        self.app.load_sample()
+        self.load_evidence()
+        self.app.authorized.set(True)
         identity = self.app.identities[0]
         with patch('ui.messagebox.askyesno', return_value=False):
-            self.app.new_assessment()
+            self.app.start_suite()
         self.assertEqual(self.app.identities, [identity])
-        with patch('ui.messagebox.askyesno', return_value=True):
-            self.app.new_assessment()
+        with patch('ui.messagebox.askyesno', return_value=True), patch('ui.threading.Thread'):
+            self.app.start_suite()
         self.assertEqual(self.app.identities, [])
-        self.assertEqual(self.app.mode, 'manual')
 
-    def test_sample_reports_are_numbered_and_open_latest_report(self):
-        self.app.load_sample()
+    def test_reports_are_numbered_and_open_latest_report(self):
+        self.load_evidence()
         first_report = self.app.current_report_path
         self.assertTrue(first_report.is_file())
-        self.assertEqual(first_report.name, 'ethernet-ip-sample-192.0.2.10.pdf')
-        with patch('ui.messagebox.askyesno', return_value=True):
-            self.app.load_sample()
+        self.assertEqual(first_report.name, 'ethernet-ip-live-192.0.2.10.pdf')
+        self.load_evidence()
         latest_report = self.app.current_report_path
-        self.assertEqual(latest_report.name, 'ethernet-ip-sample-192.0.2.10_2.pdf')
+        self.assertEqual(latest_report.name, 'ethernet-ip-live-192.0.2.10_2.pdf')
         self.assertEqual(self.app.current_report_number, 2)
         self.assertEqual(self.app.open_report_button.cget('text'), 'Open current report (#2)')
         with patch('ui.os.startfile', create=True) as startfile:
@@ -605,7 +548,7 @@ class UITests(unittest.TestCase):
         startfile.assert_called_once_with(str(latest_report))
 
     def test_report_save_failure_is_shown(self):
-        self.app.load_sample()
+        self.load_evidence()
         self.app.report_is_current = False
         with patch('ui.ReportGenerator.save', side_effect=OSError('disk error')), \
                 patch('ui.messagebox.showerror') as error:
@@ -614,18 +557,21 @@ class UITests(unittest.TestCase):
         self.assertFalse(self.app.report_is_current)
 
     def test_replacement_blocks_unsaved_review_and_changed_scope(self):
-        self.app.load_sample()
+        self.load_evidence()
+        self.app.authorized.set(True)
         self.app.catalog.selection_set('EIP-01')
         self.app._select_surface()
         self.app.notes.insert('1.0', 'Unsaved evidence')
-        with patch('ui.messagebox.askyesno', return_value=True), patch('ui.messagebox.showwarning') as warning:
-            self.app.new_assessment()
+        with patch('ui.messagebox.askyesno', return_value=True), patch('ui.messagebox.showwarning') as warning, \
+                patch('ui.threading.Thread') as thread:
+            self.app.start_suite()
+        thread.assert_not_called()
         warning.assert_called_once()
         self.assertEqual(self.app.notes.get('1.0', 'end').strip(), 'Unsaved evidence')
         self.app.notes.delete('1.0', 'end')
         self.app.target.set('192.0.2.11')
-        with patch('ui.messagebox.askyesno', return_value=True):
-            self.app.new_assessment()
+        with patch('ui.messagebox.askyesno', return_value=True), patch('ui.threading.Thread'):
+            self.app.start_suite()
         self.assertEqual(self.app.scope_target, '192.0.2.11')
 
     def test_mixed_selection_requires_additional_fuzz_confirmation(self):
@@ -659,40 +605,6 @@ class UITests(unittest.TestCase):
         self.assertEqual(self.app.live_tree.item('FUZ-02', 'values')[2], '[i] Observed')
         self.assertEqual(self.app.build_report()['live_test_run']['selected_cases'], ['CIP-01', 'FUZ-02'])
         self.assertTrue(self.app.build_report()['live_test_run']['exchanges'])
-
-    def test_non_executable_rows_are_in_coverage_not_runnable_list(self):
-        self.assertFalse(self.app.live_tree.exists('ETH-AUTH-001'))
-        self.assertTrue(self.app.coverage_tree.exists('ETH-AUTH-001'))
-        self.app.show_coverage()
-        self.root.update()
-        self.assertTrue(self.app.coverage_tree.winfo_ismapped())
-        self.app.coverage_tree.selection_set('ETH-AUTH-001')
-        self.app._select_coverage()
-        self.assertIn('excluded_active_write', self.app.coverage_details.get('1.0', 'end'))
-
-    def test_workbook_tab_lists_all_cases_and_explains_coverage(self):
-        from modules.test_plan import BASELINE_CASES
-
-        self.root.deiconify()
-        self.app.show_workbook()
-        self.root.update()
-        tree = self.app.workbook_tree
-        self.assertTrue(tree.winfo_ismapped())
-        self.assertEqual(set(tree.get_children()), {case.identifier for case in BASELINE_CASES})
-        self.assertEqual(tree.item('ETH-FUZ-002', 'values')[1], 'Partial: fuzz')
-        tree.selection_set('ETH-FUZ-002')
-        self.app._select_workbook_case()
-        detail = self.app.workbook_details.get('1.0', 'end')
-        self.assertIn('Invalid Class IDs', detail)
-        self.assertIn('SRS: 15.005', detail)
-        self.assertIn('Related runnable tests: FUZ-01', detail)
-        self.assertIn('not all invalid class IDs', detail)
-        tree.selection_set('ETH-AUTH-001')
-        self.app._select_workbook_case()
-        detail = self.app.workbook_details.get('1.0', 'end')
-        self.assertIn('Excluded: write', detail)
-        self.assertIn('Related runnable tests: None', detail)
-        self.assertFalse(self.app.live_tree.exists('ETH-AUTH-001'))
 
     def test_no_selection_does_not_start_test(self):
         self.app.clear_selection()
@@ -741,7 +653,7 @@ class UITests(unittest.TestCase):
             self.assertTrue(self.app.cancel_run.is_set())
             self.assertTrue(self.app.closing)
             destroy.assert_not_called()
-            self.app.events.put(('error', 'Cancelled before connection'))
+            self.app.events.put(('suite_error', 'Cancelled before connection'))
             self.app._poll()
             destroy.assert_called_once()
 

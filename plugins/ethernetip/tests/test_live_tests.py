@@ -260,13 +260,36 @@ class LiveSuiteTests(unittest.TestCase):
             'modules.live_tests.time.monotonic', return_value=0.0
         ) as clock:
             def expire(_delay):
-                clock.return_value = 31.0
+                clock.return_value = 1000.0
                 return False
             with patch('threading.Event.wait', side_effect=expire):
                 run = LiveTestRunner().run('192.0.2.10', 'Lab', True)
         self.assertEqual(device.commands, [0x63])
         self.assertEqual(run['outcome'], 'incomplete')
         self.assertIn('budget', run['stop_reason'])
+
+    def test_slow_device_within_timeout_finishes_and_closes_session(self):
+        for timeout in (3.0, 5.0):
+            with self.subTest(timeout=timeout):
+                device = DeviceSocket()
+                clock = [0.0]
+                original_send = device.sendall
+
+                def slow_send(request):
+                    original_send(request)
+                    clock[0] += timeout - 0.1
+
+                def wait(delay=None):
+                    clock[0] += delay or 0
+                    return False
+
+                with patch('core.connection.socket.create_connection', return_value=device), patch(
+                    'time.monotonic', side_effect=lambda: clock[0]
+                ), patch('threading.Event.wait', side_effect=wait), patch.object(device, 'sendall', side_effect=slow_send):
+                    run = LiveTestRunner(timeout).run('192.0.2.10', 'Lab', True)
+                self.assertGreater(clock[0], 30.0)
+                self.assertEqual(run['outcome'], 'completed')
+                self.assertEqual(device.commands[-1], 0x66)
 
     def test_cancellation_after_read_still_cleans_up_session(self):
         device = DeviceSocket()
@@ -329,6 +352,8 @@ class LiveSuiteTests(unittest.TestCase):
         ), patch.object(device, 'sendall', side_effect=corrupt_cip):
             run = LiveTestRunner().run('192.0.2.10', 'Lab', True)
         self.assertEqual(run['test_results'][4]['status'], 'protocol_anomaly')
+        self.assertEqual(device.commands.count(0x6F), 7)
+        self.assertEqual(run['unexpected_replies'], [f'CIP-{attribute:02}' for attribute in range(1, 8)])
         self.assertEqual(device.commands[-1], 0x66)
         report = ReportGenerator().build('192.0.2.10', 'Lab', True, 'live', run['outcome'],
                                          [Identity(**item) for item in run['identities']], SecurityAssessment(), live_run=run)
@@ -396,13 +421,13 @@ class FuzzSuiteTests(unittest.TestCase):
                 ), patch('threading.Event.wait', return_value=False):
                     run = FuzzTestRunner().run('192.0.2.10', 'Lab', True, fuzz_authorized=True, case_id=case_id)
                 result = next(item for item in run['test_results'] if item['id'] == case_id)
-                header = HEADER.unpack(device.requests[1][:24])
+                header = HEADER.unpack(device.requests[0][:24])
                 self.assertEqual((header[0], header[1], header[5]), (command, 0, options))
                 self.assertEqual(result['status'], 'observed')
                 self.assertEqual(result['encapsulation_status'], '0x00000001')
                 self.assertEqual(run['outcome'], 'completed')
-                self.assertEqual(device.commands, [0x65, command, 0x66])
-                self.assertEqual(result['exchange_indices'], [1])
+                self.assertEqual(device.commands, [command])
+                self.assertEqual(result['exchange_indices'], [0])
 
     def test_unregistered_handle_case_records_cleanup_and_reuse(self):
         device = SimulatedSocket()
@@ -414,7 +439,7 @@ class FuzzSuiteTests(unittest.TestCase):
         self.assertEqual(device.commands, [0x65, 0x66, 0x6F])
         self.assertEqual(HEADER.unpack(device.requests[-1][:24])[2], 123)
         self.assertEqual(device.requests[-1][-8:], bytes.fromhex('0e03200124013001'))
-        self.assertEqual(result['exchange_indices'], [1, 2])
+        self.assertEqual(result['exchange_indices'], [2])
         self.assertEqual(result['status'], 'observed')
         self.assertEqual(result['general_status'], '0x00')
         self.assertIn('Not an authentication verdict', result['detail'])
@@ -440,7 +465,7 @@ class FuzzSuiteTests(unittest.TestCase):
         self.assertEqual(result['encapsulation_status'], '0x00000064')
         self.assertEqual(device.commands, [0x65, 0x66, 0x6F])
 
-    def test_incomplete_frame_timeout_is_inconclusive_and_skips_cleanup(self):
+    def test_ignored_incomplete_frame_is_observed_when_device_still_answers(self):
         device = SimulatedSocket()
         original_recv = device.recv
 
@@ -454,15 +479,16 @@ class FuzzSuiteTests(unittest.TestCase):
         ), patch('threading.Event.wait', return_value=False):
             run = FuzzTestRunner().run('192.0.2.10', 'Lab', True, fuzz_authorized=True, case_id='FUZ-07')
         result = next(item for item in run['test_results'] if item['id'] == 'FUZ-07')
-        self.assertEqual(HEADER.unpack(device.requests[-1][:24])[1], 1)
-        self.assertEqual(len(device.requests[-1]), 24)
-        self.assertEqual(device.commands, [0x65, 0x04])
-        self.assertEqual(result['status'], 'inconclusive')
-        self.assertEqual(run['outcome'], 'incomplete')
-        self.assertIn('remote session cleanup is unverified', run['stop_reason'])
+        self.assertEqual(HEADER.unpack(device.requests[0][:24])[1], 1)
+        self.assertEqual(len(device.requests[0]), 24)
+        self.assertEqual(device.commands, [0x04, 0x63])
+        self.assertEqual(run['device_checks'][0]['status'], 'responsive')
+        self.assertEqual(result['status'], 'observed')
+        self.assertTrue(result['no_reply'])
+        self.assertEqual(run['outcome'], 'completed')
         self.assertTrue(device.closed)
 
-    def test_incomplete_frame_response_still_reports_unverified_cleanup(self):
+    def test_answered_incomplete_frame_needs_no_session_or_device_check(self):
         device = SimulatedSocket()
         with patch('core.connection.socket.create_connection', return_value=device), patch(
             'threading.Event.wait', return_value=False
@@ -470,9 +496,9 @@ class FuzzSuiteTests(unittest.TestCase):
             run = FuzzTestRunner().run('192.0.2.10', 'Lab', True, fuzz_authorized=True, case_id='FUZ-07')
         result = next(item for item in run['test_results'] if item['id'] == 'FUZ-07')
         self.assertEqual(result['status'], 'observed')
-        self.assertEqual(run['outcome'], 'incomplete')
-        self.assertIn('remote session cleanup is unverified', run['stop_reason'])
-        self.assertEqual(device.commands, [0x65, 0x04])
+        self.assertEqual(run['outcome'], 'completed')
+        self.assertEqual(run['device_checks'], [])
+        self.assertEqual(device.commands, [0x04])
 
     def test_progress_reports_fuzz_case_results(self):
         messages = []
@@ -506,7 +532,8 @@ class FuzzSuiteTests(unittest.TestCase):
         with patch.object(device, 'recv', side_effect=recv):
             run = self.run_device(device)
         self.assertEqual(run['outcome'], 'incomplete')
-        self.assertEqual(device.commands, [0x65, 0x6F])
+        self.assertEqual(device.commands, [0x65, 0x6F, 0x63])
+        self.assertEqual(run['device_checks'][0]['status'], 'responsive')
         self.assertEqual(run['test_results'][0]['status'], 'inconclusive')
         self.assertTrue(all(result['status'] == 'not_run' for result in run['test_results'][1:]))
         self.assertTrue(device.closed)
@@ -562,7 +589,7 @@ class FuzzSuiteTests(unittest.TestCase):
             'modules.fuzz_tests.time.monotonic', return_value=0.0
         ) as clock:
             def expire(_delay):
-                clock.return_value = 61.0
+                clock.return_value = 1000.0
                 return False
             with patch('threading.Event.wait', side_effect=expire):
                 run = FuzzTestRunner().run('192.0.2.10', 'Lab', True, fuzz_authorized=True)

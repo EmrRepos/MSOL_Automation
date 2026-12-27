@@ -134,7 +134,7 @@ class WriteTests(unittest.TestCase):
         clock = [0.0]
 
         def expire(_delay):
-            clock[0] = 61.0
+            clock[0] = 1000.0
             return False
 
         with patch('core.connection.socket.create_connection', return_value=device), \

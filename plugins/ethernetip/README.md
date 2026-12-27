@@ -43,8 +43,8 @@ or executable. Use **Open current report** to view the latest report. Recorded e
 are saved in a matching sensitive `.evidence.json` file. Select **Include packet evidence
 in report** for a hex/ASCII appendix, or enable it after the run and use **More tools >
 Save current report again**. CLI reports are saved only with `--output` as PDF or JSON.
-Optional read-access rules compare existing evidence with an approved target-bound policy;
-they are not needed to run tests.
+Optional read-access rules, supplied with the CLI `--profile` option, compare existing
+evidence with an approved target-bound policy; they are not needed to run tests.
 
 Use **More tools > Attack-surface reviews** to record supported operator decisions.
 Save unsaved notes before replacing an assessment. Existing evidence cannot be relabeled
@@ -53,21 +53,30 @@ Each selected run replaces the previous in-memory assessment. Reports identify s
 cases and required session setup and cleanup.
 Fuzz cases require a separate fuzzing confirmation. If the selection mixes baseline and
 fuzz cases, the baseline runs first and fuzzing runs in a separate session after at least
-one second. Cancellation, baseline failure, or failed baseline cleanup prevents the fuzz
-phase from starting. Mixed runs use at most two sessions and 42 requests in total; each
+one second. Cancellation, baseline failure, unexpected baseline replies, or failed baseline
+cleanup prevents the fuzz phase from starting. Mixed runs use at most two sessions and 42 requests in total; each
 phase retains its own pacing and work budget.
 
 ### Bounded fuzz tests
 
 Fuzzing is separate from the read-only baseline. Select the desired `FUZ-01` through
-`FUZ-04` rows, click **Run**, and accept the additional warning only when fuzzing that
+`FUZ-08` rows, click **Run**, and accept the additional warning only when fuzzing that
 specific target is approved. The report saves automatically.
 
-The four fixed cases probe class, instance and attribute boundaries and a mismatched CIP
+`FUZ-01` to `FUZ-04` run in one session and probe class, instance and attribute boundaries and a mismatched CIP
 path length using GetAttributeSingle. Their responses are observations, not automatic
 pass/fail or vulnerability verdicts; boundary values may be valid for a particular device.
-Timeouts and disconnects are inconclusive. An operator must monitor device and process
-health and use **Stop** if necessary; this tool does not automatically monitor them.
+`FUZ-05` to `FUZ-08` must be selected explicitly. They send an invalid command, nonzero
+options, an unregistered session handle and an incomplete payload. Each uses its own
+connection, after any session has been closed. A device may correctly ignore these requests
+or close the connection.
+
+After a timeout or disconnect, the suite waits one second and sends one ListIdentity on a new
+connection. No reply marks the case `device_unresponsive`, adds a developer review candidate
+and stops the run. If the device answers, a silent `FUZ-05` to `FUZ-08` case is `observed` and
+the run continues; a silent `FUZ-01` to `FUZ-04` case is `inconclusive` and the run stops. A crash, reboot, filtering or link loss can look
+the same. **Stop** skips this check. It is not continuous monitoring: an operator must still
+monitor device and process health.
 This is not exhaustive fuzzing or protocol conformance testing.
 
 For CLI use, from the repository root, replace the example IP with the authorized target:
@@ -85,11 +94,12 @@ authorization flag blocks the fuzz command.
 	an operations contact, backups and a recovery/stop plan before sending traffic.
 - Read-only does not mean risk-free. Fragile controllers and protocol stacks can be
 	affected even by valid requests. Prefer a representative isolated lab first.
-- **Quick identity check** sends just one ListIdentity request. The baseline opens
+- The CLI `discover` command sends just one ListIdentity request. The baseline opens
 	one TCP connection to `44818`, sends at most 12 requests and registers at most one
 	session. The seven allowed CIP reads target Identity class `0x01`, instance `1`,
 	attributes `1-7`, using GetAttributeSingle (`0x0E`). No arbitrary service executor exists.
-- Live-suite request starts are spaced by at least 250 ms, with a 30-second work budget,
+- Live-suite request starts are spaced by at least 250 ms, with a work budget of at least
+	30 seconds, extended for long timeouts so a slow device can finish and be cleaned up,
 	no automatic retries and response payloads capped at 16 KiB. Individual connection or
 	exchange deadlines default to 3 seconds and are configurable from 0.2-5 seconds via CLI.
 	A cleanup-send attempt may extend the work budget by up to one pacing interval and
@@ -99,10 +109,11 @@ authorization flag blocks the fuzz command.
 	remains usable. A broken stream is closed without additional protocol requests.
 	Force-closing the application can interrupt cleanup; stop and await completion first.
 - There is no broadcast, subnet scan, automatic retry or background network polling.
-- The opt-in fuzz suite sends up to 30 total requests including session setup and cleanup,
-	with at least one second between requests, a 60-second work budget and no retries.
-	It currently sends four fuzz cases. It stops after a timeout, transport failure,
-	encapsulation rejection or malformed response. Cleanup may take an additional pacing
+- The opt-in fuzz suite sends up to 30 total requests including session setup, cleanup
+	and device checks, with at least one second between requests, a work budget of at least
+	60 seconds that grows with the timeout and selected cases, and no retries.
+	It sends four cases by default and up to eight when selected. `FUZ-01` to `FUZ-04` stop on a
+	timeout, transport failure, encapsulation rejection or malformed response. Cleanup may take an additional pacing
 	interval and request timeout. A completed run does not establish device health.
 - A separately approved isolated-bench write-denial suite can send the original values
 	of Identity attributes 1-3 back to the device. Even same-value writes can have side
@@ -222,8 +233,10 @@ returned. Differences require investigation; gateways or configuration changes c
 explain them. The dynamic status attribute is not compared.
 
 Case statuses are `observed`, `unsupported`, `access_denied`, `protocol_anomaly`,
-`inconclusive` and `not_run`. A malformed response stops subsequent test operations;
-cleanup is still attempted when the encapsulation stream remains usable. The baseline suite
+`inconclusive` and `not_run`; fuzz cases can also be `device_unresponsive`. The baseline records
+a malformed reply or encapsulation rejection and continues while the stream remains usable;
+`unexpected_replies` lists those cases. A timeout, disconnect or invalid encapsulation frame
+stops it. A run can therefore be `completed` and still contain anomalies: check every case. The baseline suite
 does not intentionally send malformed requests or invalid attribute paths.
 No reply is specified for UnregisterSession, so the suite cannot assert remote session
 deletion. Check device logs or vendor instrumentation for that assertion.
@@ -270,7 +283,7 @@ your evidence handling process requires them.
 
 No generic framework can guarantee **all EtherNet/IP/CIP test cases**. Coverage depends
 on the applicable ODVA specifications, device capabilities, vendor objects and security
-requirements. The UI and `coverage` command explicitly show these gaps:
+requirements. The `coverage` command explicitly shows these gaps:
 
 - UDP discovery, implicit I/O, connected messaging, ownership and routed CIP: not implemented.
 - Vendor objects, tags, assemblies and negative-access assertions: require a device profile.
