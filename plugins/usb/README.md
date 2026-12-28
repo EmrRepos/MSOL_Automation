@@ -149,7 +149,7 @@ result. Unavailable evidence is not a hardware pass.
 | CDC Validation | Evaluates CDC descriptors or correlated Windows driver evidence for the selected COM port. |
 | HID Validation | Evaluates HID interface evidence when accessible. |
 | Storage Validation | Evaluates mass-storage interface evidence when accessible. |
-| Enumeration Stress Test | Performs repeated descriptor reads as a separately confirmed workflow. |
+| Enumeration Stress Test | Performs repeated descriptor reads as a separately confirmed workflow. Blocked unless Hardware mode is on. |
 | CDC Security Review | Reviews serial exposure and may send a configured read-only profile probe in Hardware mode. |
 | HID Attack Surface Review | Reviews HID interface exposure; does not inject keystrokes. |
 | Storage Exposure Review | Reviews mass-storage interface exposure; does not establish access to sensitive files. |
@@ -287,6 +287,14 @@ Manual Serial Console sessions and offline packet analysis do not create
 automated test-history entries. Keep the database and required reports when
 archiving results.
 
+### Serial profile settings
+
+A device profile's `serial` section accepts `baudrate`, `timeout`, `read_size`, `settle`,
+`bytesize` (5-8), `parity` (`N`, `E`, `O`, `M`, `S`) and `stopbits` (1, 1.5, 2). Framing defaults
+to 8-N-1. A command with `"protocol": "modbus_rtu"` passes only when the reply has the
+requested slave address and function code (or its exception), a consistent length and a valid
+CRC. An echo of the request alone is a failure.
+
 ## Development and CI
 
 Run the software tests without connected hardware:
@@ -298,10 +306,9 @@ Push-Location plugins\usb
 Pop-Location
 ```
 
-[Python CI](.github/workflows/ci.yml) runs on pushes, pull requests and manual
-workflow dispatch using Windows/Python 3.14. It checks dependencies, syntax and
-tests with mocks, synthetic captures and serial loopback; it does not certify
-physical devices, flash firmware, build executables or deploy the application.
+No CI workflow is configured in this repository; run the tests locally before merging.
+They use mocks, synthetic captures and serial loopback, and do not certify physical
+devices, flash firmware, build executables or deploy the application.
 The entry point disables bytecode-cache writes; use `-B` for other Python runs.
 
 ## Author

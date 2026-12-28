@@ -134,6 +134,8 @@ class CDCSecurityReview(TestPlugin):
             append_crc=command.get("append_crc", False),
             append_newline=command.get("append_newline", False),
             verify_crc=command.get("verify_crc", False),
+            protocol=command.get("protocol"),
+            **_profiles.line_settings(settings),
         )
 
     def _active_probe(self, device, port, report, logger):
@@ -147,6 +149,7 @@ class CDCSecurityReview(TestPlugin):
             logger,
             baudrate=settings.get("baudrate", 115200),
             timeout=settings.get("timeout", 2),
+            **_profiles.line_settings(settings),
         )
 
         if not ok:

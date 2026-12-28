@@ -32,12 +32,16 @@ DEFAULT_SERIAL = {
     "baudrate": 115200,
     "timeout": 2,
     "read_size": 256,
-    "settle": 0.2
+    "settle": 0.2,
+    "bytesize": 8,
+    "parity": "N",
+    "stopbits": 1
 }
 
 DEFAULT_COMMAND = {
     "name": "Unnamed Command",
     "payload": "",
+    "protocol": None,
     "expect": None,
     "append_crc": False,
     "append_newline": False,
@@ -188,6 +192,11 @@ def serial_settings(profile):
     if profile:
         settings.update(profile.get("serial") or {})
     return settings
+
+
+def line_settings(settings):
+    """Return the character framing arguments for opening a serial port."""
+    return {key: settings.get(key, DEFAULT_SERIAL[key]) for key in ("bytesize", "parity", "stopbits")}
 
 
 def commands(profile):

@@ -19,7 +19,8 @@ class CDCValidationTest(TestPlugin):
         profile = device_profile.find_profile(device, logger=logger)
         settings = device_profile.serial_settings(profile)
         data, error = hardware_helpers.serial_receive(
-            port, settings["baudrate"], settings["timeout"], settings["read_size"]
+            port, settings["baudrate"], settings["timeout"], settings["read_size"],
+            **device_profile.line_settings(settings),
         )
         if error:
             logger(f"[WARN] Passive CDC reception unavailable: {error}")

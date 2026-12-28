@@ -31,40 +31,34 @@ class EnumerationStressTest(TestPlugin):
             "--------------------------------"
         )
 
+        from core.hardware_helpers import read_descriptors
+
         checks = []
         details = []
 
         iterations = 10
+
+        if not use_hardware or any(device.get(key) in (None, "", "N/A") for key in ("vid", "pid")):
+            reason = (
+                "Hardware mode is required; no descriptor reads were performed."
+                if not use_hardware else
+                "USB VID and PID are required; no descriptor reads were performed."
+            )
+            logger(f"[BLOCKED] {reason}")
+            return {"status": "BLOCKED", "passed": 0, "total": iterations, "details": [reason]}
 
         for i in range(
             1,
             iterations + 1
         ):
 
-            if use_hardware and device.get("vid") and device.get("pid"):
-                try:
-                    from core.hardware_helpers import read_descriptors
-                    ok, _ = read_descriptors(device.get("vid"), device.get("pid"), logger)
-                    if ok:
-                        logger(f"[PASS] Enumeration Cycle {i}/{iterations} (pyusb)")
-                        checks.append(True)
-                    else:
-                        logger(f"[FAIL] Enumeration Cycle {i}/{iterations} (pyusb)")
-                        checks.append(False)
-                except Exception as ex:
-                    logger(f"[WARN] Enumeration stress hardware error: {ex}")
-                    checks.append(False)
-            else:
-                if device.get("status") == "Connected":
-                    logger(
-                        f"[PASS] Enumeration Cycle {i}/{iterations}"
-                    )
-                    checks.append(True)
-                else:
-                    logger(
-                        f"[FAIL] Enumeration Cycle {i}/{iterations}"
-                    )
-                    checks.append(False)
+            try:
+                ok, _ = read_descriptors(device["vid"], device["pid"], logger)
+            except Exception as ex:
+                logger(f"[WARN] Enumeration stress hardware error: {ex}")
+                ok = False
+            logger(f"[{'PASS' if ok else 'FAIL'}] Enumeration Cycle {i}/{iterations} (pyusb)")
+            checks.append(ok)
 
         passed = sum(checks)
 
