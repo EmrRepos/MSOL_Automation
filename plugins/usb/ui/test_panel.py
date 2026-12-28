@@ -28,15 +28,11 @@ SECURITY_CASES = (
     "USB-08 - USB Protocol Fuzzing",
     "USB-11 - Unauthorized USB Device Access",
     "USB-15 - Unauthorized USB Configuration Changes",
-    "USB-16 - Privilege Escalation via USB Interface",
     "USB-17 - Authentication Bypass via USB Commands",
     "USB-18 - USB-Based Configuration Extraction",
     "USB-19 - Cryptographic Key Extraction via USB",
     "USB-20 - Security Control Bypass via USB",
-    "USB-21 - Secure Boot Manipulation via USB Recovery Interface",
     "USB-22 - Firmware Downgrade Attack via USB",
-    "USB-23 - Runtime Firmware Manipulation via USB",
-    "USB-24 - Persistent Malware Delivery via USB",
     "USB-25 - Unauthorized DFU Mode Entry",
 )
 SECURITY_EVIDENCE_CASES = {
@@ -76,7 +72,8 @@ class TestPanel(QGroupBox):
         layout = QVBoxLayout()
         layout.setSpacing(6)
 
-        category_title = QLabel("2. Select testing category")
+        category_title = QLabel("2. Select testing category (V&V recommended first)")
+        category_title.setWordWrap(True)
         category_title.setStyleSheet("font-weight: bold;")
         self.category = QComboBox()
         self.category.addItems([VALIDATION_CATEGORY, SECURITY_CATEGORY])

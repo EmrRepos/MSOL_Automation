@@ -6,7 +6,7 @@ Requires `pyusb` and `pyserial` to be installed when using hardware mode.
 import time
 
 
-def serial_receive(port, baudrate, timeout, read_size):
+def serial_receive(port, baudrate, timeout, read_size, bytesize=8, parity="N", stopbits=1):
     """Read unsolicited serial bytes without transmitting a request."""
     import serial
 
@@ -17,8 +17,7 @@ def serial_receive(port, baudrate, timeout, read_size):
             raise ValueError("Serial receive size must be between 1 and 65536 bytes.")
         with serial.Serial(
             port=port, baudrate=baudrate, timeout=timeout,
-            bytesize=serial.EIGHTBITS, parity=serial.PARITY_NONE,
-            stopbits=serial.STOPBITS_ONE,
+            bytesize=bytesize, parity=parity, stopbits=stopbits,
         ) as connection:
             first = connection.read(1)
             return first + connection.read(min(max(0, read_size - 1), connection.in_waiting)), None
@@ -34,6 +33,34 @@ def modbus_crc(data):
         for _ in range(8):
             crc = (crc >> 1) ^ 0xA001 if crc & 1 else crc >> 1
     return crc
+
+
+def check_modbus_reply(request, response):
+    """
+    Match a Modbus RTU reply to its request.
+
+    Returns (reply, exception_code, error). One leading copy of the request is
+    removed first, because two-wire adapters can echo transmitted bytes.
+    """
+    reply = response[len(request):] if response.startswith(request) else response
+    if not reply:
+        return b"", None, "only_request_echo_received"
+    if len(reply) < 5:
+        return reply, None, "response_too_short"
+    if modbus_crc(reply[:-2]) != int.from_bytes(reply[-2:], "little"):
+        return reply, None, "crc_mismatch"
+    if reply[0] != request[0]:
+        return reply, None, f"wrong_slave_address: expected {request[0]}, received {reply[0]}"
+    if reply[1] == request[1] | 0x80:
+        if len(reply) != 5:
+            return reply, None, "invalid_exception_length"
+        return reply, reply[2], None
+    if reply[1] != request[1]:
+        return reply, None, f"wrong_function_code: expected 0x{request[1]:02X}, received 0x{reply[1]:02X}"
+    # These functions declare how many data bytes follow.
+    if request[1] in (0x01, 0x02, 0x03, 0x04, 0x11) and len(reply) != reply[2] + 5:
+        return reply, None, "byte_count_mismatch"
+    return reply, None, None
 
 
 def build_payload(payload, append_crc=False, append_newline=False):
@@ -67,13 +94,18 @@ def serial_transaction(
     expect=None,
     append_crc=False,
     append_newline=False,
-    verify_crc=False
+    verify_crc=False,
+    protocol=None,
+    bytesize=8,
+    parity="N",
+    stopbits=1
 ):
     """
     Send an arbitrary payload to a serial device and capture the reply.
 
-    This is protocol-neutral: the caller supplies the bytes to send and the
-    optional expectation. Nothing device-specific is assumed.
+    The caller supplies the bytes to send and the optional expectation.
+    Replies are protocol-neutral unless ``protocol`` is ``"modbus_rtu"``, which
+    requires a reply matching the request's slave address and function code.
 
     Returns (ok, info) where info is a dict describing the exchange.
     """
@@ -89,13 +121,22 @@ def serial_transaction(
         logger(f"[FAIL] Invalid payload: {ex}")
         return False, {"error": f"bad_payload: {ex}"}
 
+    if protocol not in (None, "modbus_rtu"):
+        logger(f"[FAIL] Unsupported profile protocol: {protocol}")
+        return False, {"error": f"unsupported_protocol: {protocol}"}
+    if protocol == "modbus_rtu" and (
+        len(request) < 4 or modbus_crc(request[:-2]) != int.from_bytes(request[-2:], "little")
+    ):
+        logger("[FAIL] Modbus RTU request must include a slave address, function code and valid CRC")
+        return False, {"error": "bad_payload: invalid Modbus RTU request"}
+
     try:
         ser = serial.Serial(
             port=port,
             baudrate=baudrate,
-            bytesize=serial.EIGHTBITS,
-            parity=serial.PARITY_NONE,
-            stopbits=serial.STOPBITS_ONE,
+            bytesize=bytesize,
+            parity=parity,
+            stopbits=stopbits,
             timeout=timeout,
             write_timeout=timeout
         )
@@ -127,7 +168,18 @@ def serial_transaction(
 
         logger(f"[INFO] RX {len(response)} bytes: {response.hex(' ')}")
 
-        if verify_crc:
+        if protocol == "modbus_rtu":
+            response, exception_code, error = check_modbus_reply(request, response)
+            if error:
+                logger(f"[FAIL] Invalid Modbus reply: {error}")
+                info["error"] = error
+                return False, info
+            info["crc_ok"] = True
+            if exception_code is not None:
+                info["modbus_exception"] = exception_code
+                logger(f"[INFO] Matching Modbus exception reply: 0x{exception_code:02X}")
+            logger("[PASS] Modbus address, function code, length and CRC valid")
+        elif verify_crc:
             if len(response) < 3:
                 logger("[FAIL] Response too short to contain a CRC")
                 info["error"] = "response_too_short"
@@ -231,7 +283,7 @@ def _format_bcd(value):
         raw = int(value)
     except (TypeError, ValueError):
         return None
-    return f"{(raw >> 8) & 0xFF}.{(raw >> 4) & 0x0F}{raw & 0x0F}"
+    return f"{raw >> 8:X}.{raw & 0xFF:02X}"
 
 
 def get_usb_backend():
@@ -301,6 +353,8 @@ def read_descriptors(vid, pid, logger, require_unique=False):
             "bcdUSB": _format_bcd(getattr(dev, 'bcdUSB', None)),
             "bcdDevice": _format_bcd(getattr(dev, 'bcdDevice', None)),
             "bMaxPacketSize0": getattr(dev, 'bMaxPacketSize0', None),
+            "speed": getattr(dev, "speed", None),
+            "string_indices": {},
             "bNumConfigurations": getattr(dev, 'bNumConfigurations', None),
             "strings": {},
             "strings_available": False,
@@ -320,6 +374,7 @@ def read_descriptors(vid, pid, logger, require_unique=False):
 
         for label, attr in string_fields:
             index = getattr(dev, attr, 0)
+            desc["string_indices"][label] = index
             if not index:
                 continue
             try:
@@ -327,8 +382,8 @@ def read_descriptors(vid, pid, logger, require_unique=False):
                 if value:
                     desc["strings"][label] = value
                     desc["strings_available"] = True
-            except Exception:
-                pass
+            except (usb.core.USBError, ValueError, UnicodeError, NotImplementedError) as exc:
+                logger(f"[WARN] Cannot read {label} string {index}: {exc}")
 
         if desc["strings_available"]:
             logger(f"[INFO] String descriptors: {desc['strings']}")
@@ -345,12 +400,16 @@ def read_descriptors(vid, pid, logger, require_unique=False):
                 raise TypeError("Active USB configuration is unavailable.")
             desc["config"] = {
                 "bNumInterfaces": getattr(cfg, "bNumInterfaces"),
-                "bConfigurationValue": getattr(cfg, "bConfigurationValue")
+                "bConfigurationValue": getattr(cfg, "bConfigurationValue"),
+                "bmAttributes": getattr(cfg, "bmAttributes", None),
+                "bMaxPower": getattr(cfg, "bMaxPower", None),
             }
 
             for intf in cfg:
                 intf_info = {
                     "bInterfaceNumber": getattr(intf, "bInterfaceNumber"),
+                    "bAlternateSetting": getattr(intf, "bAlternateSetting", None),
+                    "bNumEndpoints": getattr(intf, "bNumEndpoints", None),
                     "bInterfaceClass": getattr(intf, "bInterfaceClass"),
                     "bInterfaceSubClass": getattr(intf, "bInterfaceSubClass"),
                     "bInterfaceProtocol": getattr(intf, "bInterfaceProtocol"),
@@ -363,8 +422,9 @@ def read_descriptors(vid, pid, logger, require_unique=False):
                             "bmAttributes": getattr(ep, "bmAttributes"),
                             "wMaxPacketSize": getattr(ep, "wMaxPacketSize")
                         })
-                except Exception:
-                    pass
+                except (usb.core.USBError, ValueError, NotImplementedError) as exc:
+                    intf_info["endpoint_error"] = str(exc)
+                    logger(f"[WARN] Endpoint descriptors unavailable: {exc}")
                 desc["interfaces"].append(intf_info)
 
             desc["interfaces_available"] = True

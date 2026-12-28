@@ -101,7 +101,7 @@ class SerialCommunicationTest(TestPlugin):
                 "Live exchange skipped (hardware mode off)"
             )
 
-            return self._result(checks, details, logger)
+            return {"status": "BLOCKED", "passed": 0, "total": 1, "details": details}
 
         settings = _profiles.serial_settings(profile)
 
@@ -109,7 +109,8 @@ class SerialCommunicationTest(TestPlugin):
             port,
             logger,
             baudrate=settings.get("baudrate", 115200),
-            timeout=settings.get("timeout", 2)
+            timeout=settings.get("timeout", 2),
+            **_profiles.line_settings(settings)
         )
 
         if ok:
@@ -208,7 +209,9 @@ class SerialCommunicationTest(TestPlugin):
                 expect=command.get("expect"),
                 append_crc=command.get("append_crc", False),
                 append_newline=command.get("append_newline", False),
-                verify_crc=command.get("verify_crc", False)
+                verify_crc=command.get("verify_crc", False),
+                protocol=command.get("protocol"),
+                **_profiles.line_settings(settings)
             )
 
         except Exception as ex:
@@ -237,6 +240,7 @@ class SerialCommunicationTest(TestPlugin):
             details.append(
                 f"{label}: responded "
                 f"({info.get('response_len', 0)} bytes)"
+                + (f", Modbus exception 0x{info['modbus_exception']:02X}" if "modbus_exception" in info else "")
             )
 
             return

@@ -426,7 +426,7 @@ class SidebarLayoutTests(unittest.TestCase):
                     max(combo.fontMetrics().horizontalAdvance(combo.itemText(i)) for i in range(combo.count())),
                 )
                 window.test_panel.category.setCurrentText("Security Testing")
-                combo.setCurrentText("USB-21 - Secure Boot Manipulation via USB Recovery Interface")
+                combo.setCurrentText("USB-07 - Malformed USB Descriptor Injection")
                 self.app.processEvents()
                 self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)
                 self.assertIn(combo.currentText(), window.test_panel.selection_description.text())

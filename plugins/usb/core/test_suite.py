@@ -62,6 +62,113 @@ def overall_status(rows):
     return "PASS" if "PASS" in statuses else "BLOCKED"
 
 
+def descriptor_checks(info, device):
+    for field, key in (("idVendor", "vid"), ("idProduct", "pid")):
+        actual, expected = _id(info.get(field)), _id(device.get(key))
+        yield (actual == expected if actual and expected else None), (
+            f"{field}={actual}, selected OS device={expected}"
+        )
+    for field in ("bcdUSB", "bcdDevice"):
+        value = info.get(field)
+        yield (value.replace(".", "").isdecimal() if value else None), (
+            f"{field}={value}, expected decimal BCD digits"
+        )
+    for field in ("bDeviceClass", "bDeviceSubClass", "bDeviceProtocol"):
+        value = info.get(field)
+        yield (0 <= value <= 255 if value is not None else None), f"{field}={value}, expected byte"
+    # PyUSB speed codes; SuperSpeed encodes the EP0 size as an exponent.
+    sizes = {1: (8,), 2: (8, 16, 32, 64), 3: (64,), 4: (9,), 5: (9,)}
+    speed = info.get("speed")
+    packet = info.get("bMaxPacketSize0")
+    expected = sizes.get(speed)
+    valid = packet in expected if expected and packet is not None else None
+    yield valid, f"Speed code {speed}: bMaxPacketSize0={packet}, expected {expected}"
+    count = info.get("bNumConfigurations")
+    yield count > 0 if count is not None else None, f"bNumConfigurations={count}, expected >=1"
+    for label, index in info.get("string_indices", {}).items():
+        if index:
+            value = info["strings"].get(label)
+            yield (None if value is None else bool(value.strip()) and "\0" not in value
+                   and len(value.encode("utf-16-le")) <= 252), (
+                f"{label} index {index}: {value!r}, expected nonblank text without NUL, <=126 UTF-16 units"
+            )
+    cfg = info.get("config")
+    if not cfg or not info.get("interfaces_available"):
+        yield None, "Active configuration and interface evidence unavailable"
+        return
+    attrs = cfg.get("bmAttributes")
+    yield (attrs & 0x9F == 0x80 if attrs is not None else None), (
+        f"bmAttributes={attrs}, expected bit 7 set and bits 0-4 clear; "
+        f"bMaxPower={cfg.get('bMaxPower')} (raw declaration, not measured)"
+    )
+    power = cfg.get("bMaxPower")
+    if power is not None and speed in sizes:
+        unit = 8 if speed >= 4 else 2
+        yield 0 <= power <= 255, f"Declared maximum bus current: {power * unit} mA ({unit} mA/unit)"
+    else:
+        yield None, "Cannot decode declared current without speed and bMaxPower"
+    settings = [(i.get("bInterfaceNumber"), i.get("bAlternateSetting")) for i in info["interfaces"]]
+    if any(None in pair for pair in settings):
+        yield None, "Missing interface number or alternate setting"
+        return
+    number = cfg["bNumInterfaces"]
+    defaults = {n for n, alt in settings if alt == 0}
+    valid = (number > 0 and defaults == set(range(number))
+             and len(set(settings)) == len(settings)
+             and all(n in defaults for n, _ in settings))
+    yield valid, f"Expected {number} interfaces with unique settings and alternate 0; observed {settings}"
+
+
+def endpoint_checks(info):
+    speed = info.get("speed")
+    owners = {}
+    for interface in info["interfaces"]:
+        number = interface.get("bInterfaceNumber")
+        label = f"Interface {number} alt {interface.get('bAlternateSetting')}"
+        if "endpoint_error" in interface:
+            yield None, f"{label}: {interface['endpoint_error']}"
+            continue
+        endpoints = interface.get("endpoints", [])
+        count = interface.get("bNumEndpoints")
+        yield (len(endpoints) == count if count is not None else None), (
+            f"{label}: expected {count} endpoints, observed {len(endpoints)}"
+        )
+        seen = set()
+        for ep in endpoints:
+            address, attrs, raw = (ep.get(k) for k in ("bEndpointAddress", "bmAttributes", "wMaxPacketSize"))
+            if None in (address, attrs, raw):
+                yield None, f"{label}: incomplete endpoint descriptor"
+                continue
+            kind = ("control", "isochronous", "bulk", "interrupt")[attrs & 3]
+            direction = "IN" if address & 128 else "OUT"
+            size = raw & 0x7FF
+            unique = address not in seen and owners.setdefault(address, number) == number
+            seen.add(address)
+            valid = unique and not address & 0x70 and address & 15 != 0 and not raw & 0xE000
+            if kind == "bulk":
+                valid &= size in {1: (), 2: (8, 16, 32, 64), 3: (512,), 4: (1024,), 5: (1024,)}.get(speed, ())
+            elif kind == "interrupt":
+                valid &= 0 < size <= {1: 8, 2: 64}.get(speed, 1024)
+            elif kind == "isochronous":
+                valid &= speed != 1 and size <= (1023 if speed == 2 else 1024)
+            else:
+                valid &= size in {1: (8,), 2: (8, 16, 32, 64), 3: (64,), 4: (512,), 5: (512,)}.get(speed, ())
+            transactions = raw >> 11 & 3
+            valid &= transactions == 0 or (speed == 3 and kind in ("interrupt", "isochronous") and transactions < 3)
+            yield (valid if speed in (1, 2, 3, 4, 5) else None), (
+                f"{label}: 0x{address:02X} {direction} {kind}, {size} bytes; "
+                f"address unique={unique}, speed code={speed}, raw wMaxPacketSize={raw}"
+            )
+
+
+def apply_checks(row, checks):
+    for valid, detail in checks:
+        status = "BLOCKED" if valid is None else "PASS" if valid else "FAIL"
+        row["details"].append(f"[{status}] {detail}")
+        if row["status"] == "PASS" or (row["status"] == "BLOCKED" and status == "FAIL"):
+            row["status"] = status
+
+
 class ApplicableSuite:
     def __init__(self, plugins, refresh=refresh_device, read_descriptors=None):
         self.plugins = plugins
@@ -252,12 +359,14 @@ class ApplicableSuite:
                     descriptor_error or "Interface/endpoint descriptors unavailable; no metadata-only pass."
                 ])
                 return
-            endpoints = [ep for interface in interfaces for ep in interface.get("endpoints", [])]
             row.update(
-                status="PASS" if endpoints else "FAIL",
+                status="PASS" if interfaces else "BLOCKED",
                 evidence="Live USB configuration descriptors (snapshot this run)",
-                details=[f"Endpoints: {endpoints}"],
+                details=[] if interfaces else ["No interface evidence."],
             )
+            apply_checks(row, endpoint_checks(info))
+            if row["status"] == "PASS" and not any(i.get("endpoints") for i in interfaces):
+                row.update(status="SKIPPED", details=["No non-default endpoints declared."])
             return
         class_codes = {"CDC Validation": (2, 10), "HID Validation": (3,), "Storage Validation": (8,)}
         class_names = {"CDC Validation": "CDC", "HID Validation": "HID", "Storage Validation": "Mass Storage"}
@@ -300,6 +409,11 @@ class ApplicableSuite:
         row.update(status=outcome["status"], details=list(outcome.get("details", [])))
         if name == "CDC Validation":
             row["evidence"] += " + passive serial observation" if hardware else " (no live serial data)"
+            if hardware:
+                if "driver_evidence" not in row:
+                    row["driver_evidence"] = inspect_cdc_driver(device)
+                row["details"].append(row["driver_evidence"]["details"])
         if name == "Descriptor Validation" and hardware:
             row["evidence"] = "Live USB descriptors + fresh OS identity + selected-device metadata"
             row["descriptor_snapshot"] = deepcopy(descriptors)
+            apply_checks(row, descriptor_checks(info, device))

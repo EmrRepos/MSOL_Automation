@@ -20,6 +20,19 @@ The objective of this document is to explain:
 
 ## Standard USB Validation
 
+Start with V&V after scanning. Category switching remains optional; there is no prerequisite gate.
+In hardware mode the suite checks EP0 size against negotiated speed, configuration count,
+advertised identity strings, active configuration attribute bits and interface alternate settings.
+Missing required evidence blocks these checks; a confirmed mismatch fails validation.
+Raw bMaxPower is a declaration, not a measurement of actual current.
+The suite compares VID/PID with OS identity, checks BCD digits, device class fields,
+string length and embedded NULs, and decodes declared current using negotiated speed.
+Endpoint Validation checks counts, address conflicts, reserved bits and packet sizes
+for the active configuration, allowing address reuse across alternate settings.
+CDC includes selected-port Windows driver observations, not a driver compatibility verdict.
+These checks do not certify vendor requirements, fleet-wide serial uniqueness,
+other operating systems, physical power draw or suspend/resume behavior.
+
 This single selector entry groups exactly seven checks: Enumeration Validation,
 Descriptor Validation, Descriptor Robustness Test, Endpoint Validation,
 CDC Validation, HID Validation and Storage Validation. Their individual
