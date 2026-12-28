@@ -79,10 +79,22 @@ identity loss or a USB error other than a stall. Responses and backend-reported 
 are logged; the host or driver may reject a request before it reaches the device.
 the outcome remains BLOCKED because this limited probe cannot establish security or
 comprehensive fuzzing coverage. It can disrupt the device, so use an authorized lab
-device. The remaining spreadsheet cases are not implemented and cannot be started.
-They are distinct from the existing security reviews. Select **USB devices**
-to discover non-COM devices; other workflows still require COM selection. Driver
-restrictions or missing/ambiguous identity can prevent collection.
+device. USB-07 follows the same model with a bounded set of malformed descriptor
+requests (invalid descriptor types, out-of-range indices and oversized lengths).
+The remaining spreadsheet cases are now implemented in two honest families and are
+distinct from the three named security reviews. The read-only descriptor-evidence
+cases (USB-02, USB-03, USB-04, USB-21, USB-22, USB-23, USB-24) collect live
+descriptor evidence (bound interface classes, DFU/recovery and mass-storage
+interfaces, self-asserted identity, firmware release) and stay BLOCKED because the
+attack itself is not verified and nothing is written to the device. The active
+serial cases (USB-11, USB-15, USB-16, USB-17, USB-18, USB-19, USB-20) open the
+service port and report a valid unauthenticated reply as attack surface, not a
+vulnerability; a state-changing command is withheld unless the caller opts in
+(`active_write_opt_in`), and only a device acting on an unauthenticated
+state-changing command is reported as a confirmed vulnerability that fails the
+case. Select **USB devices** to discover non-COM devices; the active serial cases
+still require COM selection. Driver restrictions or missing/ambiguous identity can
+prevent collection.
 
 See [One-click applicable device suite](README.md#one-click-applicable-device-suite)
 for prerequisites, cancellation and outcome semantics. Descriptor Robustness

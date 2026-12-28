@@ -38,6 +38,104 @@ def record(
     return struct.pack(endian + "IIII", 123, 456, len(packet), len(packet) + truncated) + packet
 
 
+def _pcapng_block(block_type, body, endian="<"):
+    total = 12 + len(body)
+    return struct.pack(endian + "II", block_type, total) + body + struct.pack(endian + "I", total)
+
+
+def pcapng_shb(endian="<"):
+    bom = 0x1A2B3C4D
+    body = struct.pack(endian + "IHHq", bom, 1, 0, -1)
+    return _pcapng_block(0x0A0D0D0A, body, endian)
+
+
+def pcapng_idb(endian="<", tsresol=None):
+    body = struct.pack(endian + "HHI", 249, 0, SNAPLEN)
+    if tsresol is not None:
+        body += struct.pack(endian + "HH", 9, 1) + bytes([tsresol]) + b"\x00\x00\x00"
+    return _pcapng_block(0x00000001, body, endian)
+
+
+def pcapng_epb(payload=b"password=TestSecret123", *, endian="<", endpoint=1, urb=1,
+               info=0, status=0, bus=2, address=7, transfer=3, iface=0,
+               ts_high=0, ts_low=123456):
+    packet = struct.pack(
+        "<HQIHBHHBBI", 27, urb, status, 9, info,
+        bus, address, endpoint, transfer, len(payload),
+    ) + payload
+    pad = (-len(packet)) % 4
+    body = struct.pack(endian + "IIIII", iface, ts_high, ts_low, len(packet), len(packet))
+    body += packet + b"\x00" * pad
+    return _pcapng_block(0x00000006, body, endian)
+
+
+class PcapngAnalysisTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.source = self.root / "capture.pcapng"
+
+    def analyze(self, blocks, **kwargs):
+        self.source.write_bytes(blocks)
+        return analyze_capture(str(self.source), **kwargs)
+
+    def test_pcapng_credential_and_frame_evidence(self):
+        data = pcapng_shb() + pcapng_idb() + pcapng_epb()
+        result = self.analyze(data)
+        self.assertEqual(result.sha256, hashlib.sha256(data).hexdigest())
+        finding = next(item for item in result.findings if item.rule == "CREDENTIAL_PATTERN")
+        self.assertEqual((finding.bus, finding.address, finding.endpoint), (2, 7, 1))
+        self.assertEqual(result.payload_records_scanned, 1)
+        self.assertIn("[REDACTED]", finding.evidence[0].note)
+        self.assertNotIn("TestSecret123", repr(result))
+
+    def test_pcapng_endianness_and_timestamp_resolution(self):
+        for endian in ("<", ">"):
+            with self.subTest(endian=endian):
+                data = pcapng_shb(endian) + pcapng_idb(endian, tsresol=9) + pcapng_epb(endian=endian, ts_low=456)
+                result = self.analyze(data)
+                self.assertEqual(result.payload_records_scanned, 1)
+                self.assertIn(".000000456Z", result.findings[0].evidence[0].timestamp)
+
+    def test_pcapng_default_microsecond_resolution(self):
+        data = pcapng_shb() + pcapng_idb() + pcapng_epb(ts_low=123456)
+        result = self.analyze(data)
+        self.assertIn(".123456000Z", result.findings[0].evidence[0].timestamp)
+
+    def test_pcapng_rejects_non_usbpcap_link_type(self):
+        body = struct.pack("<HHI", 1, 0, SNAPLEN)
+        data = pcapng_shb() + _pcapng_block(0x00000001, body)
+        with self.assertRaisesRegex(AnalysisError, "link type 1"):
+            self.analyze(data)
+
+    def test_pcapng_unknown_blocks_are_skipped(self):
+        data = (
+            pcapng_shb() + pcapng_idb()
+            + _pcapng_block(0x00000005, b"\x00" * 8)  # Interface Statistics Block
+            + pcapng_epb()
+        )
+        result = self.analyze(data)
+        self.assertEqual(result.payload_records_scanned, 1)
+
+    def test_pcapng_invalid_files_fail_explicitly(self):
+        good = pcapng_shb() + pcapng_idb() + pcapng_epb()
+        for data in (
+            b"\x0a\x0d\x0d\x0a" + bytes(20),
+            pcapng_shb() + pcapng_epb(),            # EPB before any interface
+            good[:-1],                               # truncated trailer
+            pcapng_shb()[:8],                        # truncated SHB
+        ):
+            with self.subTest(data=data[:16]):
+                self.source.write_bytes(data)
+                with self.assertRaises(AnalysisError):
+                    analyze_capture(str(self.source))
+
+
 class AnalysisTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

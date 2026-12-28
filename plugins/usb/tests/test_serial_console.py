@@ -153,6 +153,85 @@ class SerialConsoleTests(unittest.TestCase):
                 self.warning.assert_called_once()
                 self.assertEqual(connection.in_waiting, 0)
 
+    def _connect_fake(self, responder):
+        class FakePort:
+            def __init__(self):
+                self.is_open = True
+                self._out = bytearray()
+                self.written = bytearray()
+            @property
+            def in_waiting(self):
+                return len(self._out)
+            def read(self, size):
+                chunk, self._out = bytes(self._out[:size]), self._out[size:]
+                return chunk
+            def write(self, data):
+                self.written += data
+                self._out += responder(bytes(data))
+                return len(data)
+            def flush(self):
+                pass
+            def reset_input_buffer(self):
+                self._out = bytearray()
+            def close(self):
+                self.is_open = False
+        port = FakePort()
+        with patch("plugins.serial_console.serial.Serial", return_value=port):
+            self.console.connect_port()
+        self.addCleanup(port.close)
+        return port
+
+    def test_modbus_mode_appends_crc_and_confirms_valid_reply(self):
+        from core.hardware_helpers import modbus_crc
+
+        def responder(request):
+            data = b"\xff\x01\x02\x03"
+            frame = bytes([request[0], request[1], len(data)]) + data
+            return frame + modbus_crc(frame).to_bytes(2, "little")
+
+        port = self._connect_fake(responder)
+        self.console.modbus_mode.setChecked(True)
+        self.console.tx_box.setText("6f 11")
+        self.console.send_hex()
+        expected_tx = bytes.fromhex("6f11") + modbus_crc(bytes.fromhex("6f11")).to_bytes(2, "little")
+        self.assertEqual(bytes(port.written), expected_tx)
+        self.console.finish_response_check()
+        self.assertIn("VALID MODBUS REPLY", self.console.response_status.text())
+        self.assertFalse(self.console.response_pending)
+        self.assertTrue(self.console.btn_send_hex.isEnabled())
+
+    def test_modbus_mode_reports_device_exception_as_two_way(self):
+        from core.hardware_helpers import modbus_crc
+
+        def responder(request):
+            frame = bytes([request[0], request[1] | 0x80, 0x01])
+            return frame + modbus_crc(frame).to_bytes(2, "little")
+
+        self._connect_fake(responder)
+        self.console.modbus_mode.setChecked(True)
+        self.console.tx_box.setText("6f 11")
+        self.console.send_hex()
+        self.console.finish_response_check()
+        self.assertIn("device exception 0x01", self.console.response_status.text())
+
+    def test_modbus_mode_flags_bad_crc_reply(self):
+        def responder(request):
+            return bytes([request[0], request[1], 0x02, 0xAA, 0xBB, 0x00, 0x00])
+
+        self._connect_fake(responder)
+        self.console.modbus_mode.setChecked(True)
+        self.console.tx_box.setText("6f 11")
+        self.console.send_hex()
+        self.console.finish_response_check()
+        self.assertIn("INVALID MODBUS REPLY", self.console.response_status.text())
+
+    def test_modbus_mode_requires_address_and_function(self):
+        self._connect_fake(lambda request: b"")
+        self.console.modbus_mode.setChecked(True)
+        self.console.tx_box.setText("")
+        self.console.send_hex()
+        self.warning.assert_called_once()
+
     def test_send_disconnected_reports_error(self):
         self.console.tx_box.setText("STATUS")
         self.console.send_ascii()

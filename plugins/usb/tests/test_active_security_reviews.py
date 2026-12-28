@@ -319,6 +319,178 @@ class StorageActiveProbeTests(unittest.TestCase):
         self.assertEqual(result["status"], "PASS")
 
 
+class CommandChannelCaseTests(unittest.TestCase):
+    """Active serial security cases (USB-11, 15, 16, 17, 18, 19, 20)."""
+
+    def setUp(self):
+        self.device = {
+            "name": "Micro Motion 5700 USB Port (COM6)",
+            "vid": "15A2", "pid": "0400", "usb_class": "CDC",
+            "port": "COM6", "status": "Connected",
+        }
+
+    @staticmethod
+    def modbus_frame(hex_data):
+        body = bytes.fromhex(hex_data)
+        return body + modbus_crc(body).to_bytes(2, "little")
+
+    def run_probe(self, case, response, device=None):
+        from plugins import security_cases
+        logs, logger = sink()
+        serial_port = MagicMock()
+        serial_port.read.return_value = response
+        with (
+            patch("plugins.security_cases._hw.cdc_check", return_value=(True, "port_accessible")),
+            patch("serial.Serial", return_value=serial_port),
+            patch("core.hardware_helpers.time.sleep"),
+        ):
+            result = case.execute(device or self.device, logger, use_hardware=True)
+        return result, "\n".join(logs), serial_port
+
+    def test_hardware_off_is_inconclusive_not_a_finding(self):
+        from plugins.security_cases import AuthenticationBypass
+        logs, logger = sink()
+        result = AuthenticationBypass().execute(self.device, logger, use_hardware=False)
+        assert_contract(self, result)
+        self.assertEqual(result["status"], "PASS")
+        self.assertIn("[INCONCLUSIVE]", "\n".join(logs))
+        self.assertIn("not actively tested", "\n".join(logs).lower())
+
+    def test_no_port_is_inconclusive(self):
+        from plugins.security_cases import UnauthorizedDeviceAccess
+        logs, logger = sink()
+        result = UnauthorizedDeviceAccess().execute(dict(self.device, port="N/A"), logger, use_hardware=True)
+        assert_contract(self, result)
+        self.assertEqual(result["status"], "PASS")
+        self.assertIn("[INCONCLUSIVE]", "\n".join(logs))
+
+    def test_valid_identification_reply_is_attack_surface(self):
+        from plugins.security_cases import AuthenticationBypass
+        result, joined, _ = self.run_probe(AuthenticationBypass(), self.modbus_frame("6f 11 02 42 ff"))
+        assert_contract(self, result)
+        self.assertEqual(result["status"], "PASS")
+        self.assertIn("[SURFACE]", joined)
+        self.assertIn("no authentication step", joined)
+        self.assertNotIn("[VULN]", joined)
+
+    def test_modbus_exception_is_a_response_not_a_surface(self):
+        from plugins.security_cases import UnauthorizedDeviceAccess
+        result, joined, _ = self.run_probe(UnauthorizedDeviceAccess(), bytes.fromhex("6f 91 01 ed 8d"))
+        self.assertEqual(result["status"], "PASS")
+        self.assertIn("Modbus exception", joined)
+        self.assertNotIn("[SURFACE]", joined)
+        self.assertNotIn("[VULN]", joined)
+
+    def test_key_extraction_sends_nothing_without_a_key_command(self):
+        from plugins.security_cases import CryptographicKeyExtraction
+        result, joined, serial_port = self.run_probe(CryptographicKeyExtraction(), b"")
+        self.assertEqual(result["status"], "PASS")
+        self.assertIn("no suitable command", joined.lower())
+        serial_port.write.assert_not_called()
+
+    def test_config_change_requires_optin_and_is_not_sent(self):
+        from plugins.security_cases import UnauthorizedConfigurationChanges
+        logs, logger = sink()
+        profile = {"commands": [
+            {"name": "write preset", "payload": "hex:6f 06", "state_changing": True},
+        ]}
+        with (
+            patch("plugins.security_cases._hw.cdc_check", return_value=(True, "port_accessible")),
+            patch("plugins.security_cases._profiles.find_profile", return_value=profile),
+            patch("plugins.security_cases._profiles.serial_settings", return_value={}),
+            patch("plugins.security_cases._hw.serial_transaction") as tx,
+        ):
+            result = UnauthorizedConfigurationChanges().execute(self.device, logger, use_hardware=True)
+        assert_contract(self, result)
+        tx.assert_not_called()
+        self.assertEqual(result["status"], "PASS")
+        self.assertIn("opt-in required", "\n".join(logs).lower())
+
+    def test_config_change_accepted_under_optin_is_confirmed_vulnerability(self):
+        from plugins.security_cases import UnauthorizedConfigurationChanges
+        logs, logger = sink()
+        device = dict(self.device, active_write_opt_in=True)
+        profile = {"commands": [
+            {"name": "write preset", "payload": "hex:6f 06", "state_changing": True},
+        ]}
+        with (
+            patch("plugins.security_cases._hw.cdc_check", return_value=(True, "port_accessible")),
+            patch("plugins.security_cases._profiles.find_profile", return_value=profile),
+            patch("plugins.security_cases._profiles.serial_settings", return_value={}),
+            patch("plugins.security_cases._hw.serial_transaction",
+                  return_value=(True, {"request": "6f 06", "response": "6f 06 ok", "response_len": 4})) as tx,
+        ):
+            result = UnauthorizedConfigurationChanges().execute(device, logger, use_hardware=True)
+        assert_contract(self, result)
+        self.assertEqual(tx.call_count, 1)
+        joined = "\n".join(logs)
+        self.assertEqual(result["status"], "FAIL")
+        self.assertIn("[VULN]", joined)
+        self.assertIn("without authentication", joined.lower())
+
+
+class DescriptorEvidenceCaseTests(unittest.TestCase):
+    """Read-only descriptor-evidence cases (USB-02, 03, 04, 21, 22, 23, 24)."""
+
+    DEVICE = {"name": "Dev", "vid": "15A2", "pid": "0400", "serial": "SN-1",
+              "usb_backed": True, "status": "Connected"}
+
+    def collect(self, plugin, info):
+        from core import test_suite
+        logs, logger = sink()
+        with (
+            patch("plugins.security_descriptor_evidence.refresh_device"),
+            patch("plugins.security_descriptor_evidence.verify_unique_usb_serial"),
+            patch("plugins.security_descriptor_evidence.read_descriptors", return_value=(True, info)),
+        ):
+            result = plugin.execute(self.DEVICE, logger, use_hardware=True)
+        return result, "\n".join(logs)
+
+    def base_info(self, **extra):
+        info = {"strings": {"serial_number": "SN-1"}, "idVendor": "0x15a2", "idProduct": "0x400",
+                "bcdDevice": "2.00", "interfaces_available": True, "interfaces": []}
+        info.update(extra)
+        return info
+
+    def test_driver_exploitation_lists_bound_classes(self):
+        from plugins.security_descriptor_evidence import DriverExploitationEvidence
+        info = self.base_info(interfaces=[{"bInterfaceClass": 0x02}, {"bInterfaceClass": 0x0A}])
+        result, joined = self.collect(DriverExploitationEvidence(), info)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertIn("0x02", joined)
+        self.assertIn("CDC", joined)
+        self.assertIn("not verified", joined.lower())
+
+    def test_impersonation_reports_self_asserted_identity(self):
+        from plugins.security_descriptor_evidence import DeviceImpersonationEvidence
+        result, joined = self.collect(DeviceImpersonationEvidence(), self.base_info())
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertIn("self-asserted", joined.lower())
+        self.assertIn("SN-1", joined)
+
+    def test_firmware_downgrade_records_version_without_attempting(self):
+        from plugins.security_descriptor_evidence import FirmwareDowngradeEvidence
+        result, joined = self.collect(FirmwareDowngradeEvidence(), self.base_info())
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertIn("2.00", joined)
+        self.assertIn("no downgrade was attempted", joined.lower())
+
+    def test_firmware_update_detects_dfu_interface(self):
+        from plugins.security_descriptor_evidence import FirmwareUpdateEvidence
+        info = self.base_info(interfaces=[{"bInterfaceNumber": 1, "bInterfaceClass": 0xFE,
+                                           "bInterfaceSubClass": 0x01, "bInterfaceProtocol": 1}])
+        result, joined = self.collect(FirmwareUpdateEvidence(), info)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertIn("firmware-update (DFU)", joined)
+
+    def test_persistent_malware_delivery_detects_mass_storage(self):
+        from plugins.security_descriptor_evidence import PersistentMalwareDeliveryEvidence
+        info = self.base_info(interfaces=[{"bInterfaceNumber": 0, "bInterfaceClass": 0x08}])
+        result, joined = self.collect(PersistentMalwareDeliveryEvidence(), info)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertIn("mass-storage delivery", joined)
+
+
 class CrashSafetyTests(unittest.TestCase):
     DEVICES = [
         {"name": "Micro Motion (COM6)", "vid": "15A2", "pid": "0400", "usb_class": "CDC", "port": "COM6", "status": "Connected"},

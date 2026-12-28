@@ -480,7 +480,7 @@ class SidebarLayoutTests(unittest.TestCase):
                 window.test_panel.category.setCurrentText("Security Testing")
                 self.assertTrue(window.toolbar.start_btn.isEnabled())
                 window.test_panel.profile.setCurrentText("USB-02 - USB Driver Exploitation")
-                self.assertFalse(window.toolbar.start_btn.isEnabled())
+                self.assertTrue(window.toolbar.start_btn.isEnabled())
                 window.test_panel.profile.setCurrentText("USB-25 - Unauthorized DFU Mode Entry")
                 self.assertTrue(window.toolbar.start_btn.isEnabled())
                 window.test_panel.category.setCurrentText("Verification & Validation")

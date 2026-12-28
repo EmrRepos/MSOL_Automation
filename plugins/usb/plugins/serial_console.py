@@ -18,6 +18,8 @@ from PySide6.QtWidgets import (
     QSpinBox,
 )
 
+from core.hardware_helpers import modbus_crc, check_modbus_reply
+
 
 class SerialConsole(QWidget):
 
@@ -28,6 +30,8 @@ class SerialConsole(QWidget):
         self.ser = None
         self.connection_blocked_reason: str | None = None
         self.response_pending = False
+        self.modbus_pending = False
+        self.rx_accum = bytearray()
         self.response_timer = QTimer(self)
         self.response_timer.setSingleShot(True)
         self.response_timer.setTimerType(Qt.PreciseTimer)
@@ -125,6 +129,15 @@ class SerialConsole(QWidget):
             button_layout.addWidget(widget)
         layout.addLayout(button_layout)
         response_layout = QHBoxLayout()
+        self.modbus_mode = QCheckBox("Modbus RTU")
+        self.modbus_mode.setToolTip(
+            "Treat 'Send HEX' as a Modbus RTU request: append a CRC-16 automatically and "
+            "verify the reply's slave address, function code and CRC.\n"
+            "Type only the slave address, function code and data, e.g. 6f 11 for "
+            "Report Slave ID on address 111 (0x6F)."
+        )
+        self.modbus_mode.toggled.connect(self.update_modbus_hint)
+        response_layout.addWidget(self.modbus_mode)
         self.check_response = QCheckBox("Check reply after send")
         self.check_response.setChecked(True)
         self.response_timeout = QSpinBox()
@@ -168,7 +181,7 @@ class SerialConsole(QWidget):
         self.btn_send_ascii.setEnabled(connected and not self.response_pending)
         self.btn_send_hex.setEnabled(connected and not self.response_pending)
         for widget in (
-            self.check_response, self.response_timeout, self.expected_response,
+            self.modbus_mode, self.check_response, self.response_timeout, self.expected_response,
         ):
             widget.setEnabled(not self.response_pending)
 
@@ -176,7 +189,16 @@ class SerialConsole(QWidget):
         self.response_status.setText(message)
         self.log(f"[CHECK] {message}")
 
+    def update_modbus_hint(self, checked):
+        if checked:
+            self.tx_box.setPlaceholderText(
+                "Modbus request WITHOUT CRC (example: 6f 11 = Report Slave ID on address 111)"
+            )
+        else:
+            self.tx_box.setPlaceholderText("Text command or HEX bytes (example: 41 54 0D)")
+
     def record_response(self, data):
+        self.rx_accum += data
         self.response_bytes += len(data)
         if self.response_bytes > len(self.sent_payload):
             self.echo_only = False
@@ -197,6 +219,9 @@ class SerialConsole(QWidget):
             return
         self.response_pending = False
         self.response_timer.stop()
+        if self.modbus_pending:
+            self.finish_modbus_check()
+            return
         if not self.response_bytes:
             result = "NO REPLY: acceptance unconfirmed (not proof of rejection)."
         elif self.echo_only and self.response_bytes == len(self.sent_payload):
@@ -210,6 +235,26 @@ class SerialConsole(QWidget):
             result = "REPLY OBSERVED, EXPECTED RESPONSE NOT MATCHED: acceptance unconfirmed."
         else:
             result = "REPLY OBSERVED: acceptance unconfirmed without a documented ACK."
+        self.set_response_status(f"{result} RX: {self.response_bytes} bytes.")
+        self.update_controls()
+
+    def finish_modbus_check(self):
+        reply = bytes(self.rx_accum)
+        if not reply:
+            result = "NO MODBUS REPLY: no bytes received (not proof of rejection)."
+        else:
+            matched, exception_code, error = check_modbus_reply(self.sent_payload, reply)
+            if error == "only_request_echo_received":
+                result = "ECHO ONLY: request echoed back, no device reply."
+            elif error:
+                result = f"INVALID MODBUS REPLY ({error}): {matched.hex(' ')}"
+            elif exception_code is not None:
+                result = (
+                    f"VALID MODBUS REPLY with device exception 0x{exception_code:02X}: "
+                    "two-way communication confirmed (function unsupported, not a failure)."
+                )
+            else:
+                result = "VALID MODBUS REPLY: slave address, function code and CRC verified."
         self.set_response_status(f"{result} RX: {self.response_bytes} bytes.")
         self.update_controls()
 
@@ -312,7 +357,7 @@ class SerialConsole(QWidget):
             self.disconnect_port()
             self.report_error("Receive error", str(error))
 
-    def send_payload(self, payload):
+    def send_payload(self, payload, modbus=False):
         if not self.is_connected:
             self.report_error("Send error", "Connect to a COM port first.")
             return
@@ -357,7 +402,9 @@ class SerialConsole(QWidget):
             self.expected_matched = False
             self.response_tail = b""
             self.response_bytes = 0
+            self.rx_accum = bytearray()
             self.echo_only = True
+            self.modbus_pending = modbus
             self.response_pending = True
             self.response_timer.start(self.response_timeout.value())
             self.set_response_status(
@@ -383,6 +430,16 @@ class SerialConsole(QWidget):
             payload = bytes.fromhex(self.tx_box.text())
         except ValueError as error:
             self.report_error("HEX error", str(error))
+            return
+        if self.modbus_mode.isChecked():
+            if not payload:
+                self.report_error(
+                    "Modbus error",
+                    "Enter at least a slave address and function code, e.g. 6f 11.",
+                )
+                return
+            payload += modbus_crc(payload).to_bytes(2, "little")
+            self.send_payload(payload, modbus=True)
             return
         self.send_payload(payload)
 

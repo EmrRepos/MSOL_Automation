@@ -1074,17 +1074,16 @@ class SuiteRunnerAndUITests(unittest.TestCase):
                 continue
             self.assertNotEqual(index, -1)
             panel.profile.setCurrentIndex(index)
-            if number == 8:
-                self.assertTrue(panel.selection_is_runnable())
+            # Every listed security case is now implemented and runnable.
+            self.assertTrue(panel.selection_is_runnable())
+            if number == 7:
+                self.assertIn("malformed", panel.selection_description.text())
+            elif number == 8:
                 self.assertIn("100 malformed", panel.selection_description.text())
-            elif number == 25:
-                self.assertTrue(panel.selection_is_runnable())
-                self.assertIn("evidence collection only", panel.selection_description.text())
+            elif number in (11, 15, 16, 17, 18, 19, 20):
+                self.assertIn("security review", panel.selection_description.text())
             else:
-                self.assertFalse(panel.selection_is_runnable())
-                self.assertIn("Not implemented", panel.selection_description.text())
-                panel.start_test()
-        runner.start.assert_not_called()
+                self.assertIn("evidence collection only", panel.selection_description.text())
 
         panel.profile.setCurrentText("USB-25 - Unauthorized DFU Mode Entry")
         panel.start_test()

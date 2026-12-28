@@ -139,54 +139,11 @@ def analyze_capture(
                 digest.update(data)
                 return data
 
-            header = read(24)
-            formats = {
-                b"\xd4\xc3\xb2\xa1": ("<", 1_000_000),
-                b"\xa1\xb2\xc3\xd4": (">", 1_000_000),
-                b"\x4d\x3c\xb2\xa1": ("<", 1_000_000_000),
-                b"\xa1\xb2\x3c\x4d": (">", 1_000_000_000),
-            }
-            if len(header) != 24 or header[:4] not in formats:
-                raise AnalysisError(
-                    "Unsupported or incomplete capture header. Expected classic USBPcap PCAP; "
-                    "PCAPNG and other capture formats are not supported."
-                )
-            endian, resolution = formats[header[:4]]
-            major, minor, _, _, snaplen, linktype = struct.unpack(endian + "HHIIII", header[4:])
-            if (major, minor) != (2, 4):
-                raise AnalysisError(f"Unsupported PCAP version {major}.{minor}; expected 2.4.")
-            if linktype != 249:
-                raise AnalysisError(f"Unsupported PCAP link type {linktype}; expected USBPcap (249).")
-            if snaplen == 0:
-                raise AnalysisError("Invalid PCAP snapshot length 0; expected a positive limit.")
-            while True:
-                offset = stream.tell()
-                record = read(16)
-                if not record:
-                    break
-                if stream.tell() > before.st_size:
-                    raise AnalysisError("Capture changed during analysis. Stop recording and analyze again.")
-                if len(record) != 16:
-                    raise AnalysisError(f"Incomplete PCAP record header at byte {offset}.")
-                seconds, fraction, captured, original = struct.unpack(endian + "IIII", record)
-                if captured > snaplen or captured > original or fraction >= resolution:
-                    raise AnalysisError(f"Invalid PCAP record length/timestamp at byte {offset}.")
-                if captured > SNAPLEN:
-                    raise AnalysisError(
-                        f"Packet at byte {offset} contains {captured} captured bytes, exceeding "
-                        f"the analyzer's {SNAPLEN}-byte (1 MiB) per-packet safety limit. "
-                        "A larger declared PCAP snapshot limit is supported, but not oversized packets."
-                    )
-                packet = read(captured)
-                if len(packet) != captured:
-                    raise AnalysisError(f"Incomplete packet at byte {offset}; file may still be recording.")
+            def process(offset, timestamp, captured, original, packet):
+                nonlocal inventory_limited, repeat_evictions
                 result.packets += 1
                 if result.packets % 250 == 0:
                     progress(min(99, int(stream.tell() * 100 / max(1, before.st_size))))
-                timestamp = (
-                    datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
-                    + f".{fraction:0{6 if resolution == 1_000_000 else 9}d}Z"
-                )
                 packet_hash = hashlib.sha256(packet).hexdigest()
                 location = (None, None, None)
                 payload = b""
@@ -235,7 +192,7 @@ def analyze_capture(
                         "OBSERVED", location, "Pseudoheader or payload length is invalid/incomplete.",
                         "Inspect the frame in Wireshark and confirm capture integrity.", evidence,
                     )
-                    continue
+                    return
                 if status:
                     add(
                         "USB_TRANSFER_STATUS", "INFO", "Nonzero USB transfer status", "OBSERVED", location,
@@ -247,10 +204,10 @@ def analyze_capture(
                 canonical = bool(info & 1) == bool(endpoint & 0x80)
                 supported = transfer in (1, 3) or (transfer == 2 and packet[27] == 1)
                 if not payload:
-                    continue
+                    return
                 if not canonical or not supported or status or captured < original:
                     result.skipped_payload_records += 1
-                    continue
+                    return
                 result.payload_records_scanned += 1
                 result.payload_bytes_scanned += len(payload)
                 for pattern in (CREDENTIAL_PATTERN, AUTH_PATTERN):
@@ -298,6 +255,219 @@ def analyze_capture(
                 if len(repeats) > 4096:
                     repeats.popitem(last=False)
                     repeat_evictions += 1
+
+            def pcapng_timestamp(iface, ts_high, ts_low):
+                value = (ts_high << 32) | ts_low
+                ticks = (1 << iface["tsresol"]) if iface["pow2"] else (10 ** iface["tsresol"])
+                if ticks <= 0:
+                    ticks = 1_000_000
+                seconds, frac = divmod(value, ticks)
+                nanos = frac * 1_000_000_000 // ticks
+                try:
+                    base = datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+                except (OverflowError, OSError, ValueError):
+                    base = "1970-01-01T00:00:00"
+                return f"{base}.{nanos:09d}Z"
+
+            magic = read(4)
+            classic_formats = {
+                b"\xd4\xc3\xb2\xa1": ("<", 1_000_000),
+                b"\xa1\xb2\xc3\xd4": (">", 1_000_000),
+                b"\x4d\x3c\xb2\xa1": ("<", 1_000_000_000),
+                b"\xa1\xb2\x3c\x4d": (">", 1_000_000_000),
+            }
+            if magic in classic_formats:
+                endian, resolution = classic_formats[magic]
+                rest = read(20)
+                if len(rest) != 20:
+                    raise AnalysisError("Incomplete classic PCAP header.")
+                major, minor, _, _, snaplen, linktype = struct.unpack(endian + "HHIIII", rest)
+                if (major, minor) != (2, 4):
+                    raise AnalysisError(f"Unsupported PCAP version {major}.{minor}; expected 2.4.")
+                if linktype != 249:
+                    raise AnalysisError(f"Unsupported PCAP link type {linktype}; expected USBPcap (249).")
+                if snaplen == 0:
+                    raise AnalysisError("Invalid PCAP snapshot length 0; expected a positive limit.")
+                while True:
+                    offset = stream.tell()
+                    record = read(16)
+                    if not record:
+                        break
+                    if stream.tell() > before.st_size:
+                        raise AnalysisError("Capture changed during analysis. Stop recording and analyze again.")
+                    if len(record) != 16:
+                        raise AnalysisError(f"Incomplete PCAP record header at byte {offset}.")
+                    seconds, fraction, captured, original = struct.unpack(endian + "IIII", record)
+                    if captured > snaplen or captured > original or fraction >= resolution:
+                        raise AnalysisError(f"Invalid PCAP record length/timestamp at byte {offset}.")
+                    if captured > SNAPLEN:
+                        raise AnalysisError(
+                            f"Packet at byte {offset} contains {captured} captured bytes, exceeding "
+                            f"the analyzer's {SNAPLEN}-byte (1 MiB) per-packet safety limit. "
+                            "A larger declared PCAP snapshot limit is supported, but not oversized packets."
+                        )
+                    packet = read(captured)
+                    if len(packet) != captured:
+                        raise AnalysisError(f"Incomplete packet at byte {offset}; file may still be recording.")
+                    timestamp = (
+                        datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+                        + f".{fraction:0{6 if resolution == 1_000_000 else 9}d}Z"
+                    )
+                    process(offset, timestamp, captured, original, packet)
+            elif magic == b"\x0a\x0d\x0d\x0a":
+                total_raw = read(4)
+                bom = read(4)
+                if len(total_raw) != 4 or len(bom) != 4:
+                    raise AnalysisError("Incomplete PCAPNG section header block.")
+                if bom == b"\x1a\x2b\x3c\x4d":
+                    endian = ">"
+                elif bom == b"\x4d\x3c\x2b\x1a":
+                    endian = "<"
+                else:
+                    raise AnalysisError("Unsupported PCAPNG byte-order magic; not a valid PCAPNG file.")
+                shb_total = struct.unpack(endian + "I", total_raw)[0]
+                if shb_total < 28 or shb_total % 4:
+                    raise AnalysisError("Invalid PCAPNG section header block length.")
+                shb_version = read(4)
+                read(8)  # section length, not required for streaming analysis
+                if len(shb_version) != 4:
+                    raise AnalysisError("Incomplete PCAPNG section header block.")
+                shb_major, shb_minor = struct.unpack(endian + "HH", shb_version)
+                if shb_major != 1:
+                    raise AnalysisError(f"Unsupported PCAPNG version {shb_major}.{shb_minor}; expected 1.x.")
+                skip = shb_total - 28
+                while skip:
+                    chunk = read(min(skip, 65536))
+                    if not chunk:
+                        raise AnalysisError("Incomplete PCAPNG section header block.")
+                    skip -= len(chunk)
+                trailer = read(4)
+                if len(trailer) != 4 or struct.unpack(endian + "I", trailer)[0] != shb_total:
+                    raise AnalysisError("Invalid PCAPNG section header block trailer.")
+
+                interfaces = []
+
+                def end_block(consumed, btotal, block_offset):
+                    rest = btotal - 12 - consumed
+                    if rest < 0:
+                        raise AnalysisError(f"Invalid PCAPNG block length at byte {block_offset}.")
+                    while rest:
+                        chunk = read(min(rest, 65536))
+                        if not chunk:
+                            raise AnalysisError(f"Incomplete PCAPNG block at byte {block_offset}.")
+                        rest -= len(chunk)
+                    tail = read(4)
+                    if len(tail) != 4 or struct.unpack(endian + "I", tail)[0] != btotal:
+                        raise AnalysisError(f"Invalid PCAPNG block trailer at byte {block_offset}.")
+
+                while True:
+                    block_offset = stream.tell()
+                    btype_raw = read(4)
+                    if not btype_raw:
+                        break
+                    if len(btype_raw) != 4:
+                        raise AnalysisError(f"Incomplete PCAPNG block header at byte {block_offset}.")
+                    if stream.tell() > before.st_size:
+                        raise AnalysisError("Capture changed during analysis. Stop recording and analyze again.")
+                    total_raw = read(4)
+                    if len(total_raw) != 4:
+                        raise AnalysisError(f"Incomplete PCAPNG block header at byte {block_offset}.")
+                    btype = struct.unpack(endian + "I", btype_raw)[0]
+                    btotal = struct.unpack(endian + "I", total_raw)[0]
+                    if btotal < 12 or btotal % 4:
+                        raise AnalysisError(f"Invalid PCAPNG block length at byte {block_offset}.")
+                    if btype == 0x0A0D0D0A:
+                        raise AnalysisError("Multiple PCAPNG sections are not supported.")
+                    if btype == 0x00000001:  # Interface Description Block
+                        body = read(btotal - 12)
+                        if len(body) != btotal - 12 or len(body) < 8:
+                            raise AnalysisError(f"Incomplete PCAPNG interface block at byte {block_offset}.")
+                        linktype, _reserved, if_snaplen = struct.unpack_from(endian + "HHI", body)
+                        if linktype != 249:
+                            raise AnalysisError(
+                                f"Unsupported PCAPNG link type {linktype}; expected USBPcap (249)."
+                            )
+                        tsresol, pow2 = 6, False
+                        opt = 8
+                        while opt + 4 <= len(body):
+                            code, length = struct.unpack_from(endian + "HH", body, opt)
+                            opt += 4
+                            value = body[opt:opt + length]
+                            opt += (length + 3) & ~3
+                            if code == 0:
+                                break
+                            if code == 9 and length >= 1:
+                                raw = value[0]
+                                pow2 = bool(raw & 0x80)
+                                tsresol = raw & 0x7F
+                        interfaces.append({"snaplen": if_snaplen, "tsresol": tsresol, "pow2": pow2})
+                        tail = read(4)
+                        if len(tail) != 4 or struct.unpack(endian + "I", tail)[0] != btotal:
+                            raise AnalysisError(f"Invalid PCAPNG block trailer at byte {block_offset}.")
+                    elif btype in (0x00000006, 0x00000002):  # Enhanced / obsolete Packet Block
+                        fields = read(20)
+                        if len(fields) != 20:
+                            raise AnalysisError(f"Incomplete PCAPNG packet block at byte {block_offset}.")
+                        if btype == 0x00000006:
+                            iface_id, ts_high, ts_low, captured, original = struct.unpack(endian + "IIIII", fields)
+                        else:
+                            iface_id, _drops, ts_high, ts_low, captured, original = struct.unpack(
+                                endian + "HHIIII", fields
+                            )
+                        if iface_id >= len(interfaces):
+                            raise AnalysisError(
+                                f"PCAPNG packet block at byte {block_offset} references an undefined interface."
+                            )
+                        iface = interfaces[iface_id]
+                        if captured > original or (iface["snaplen"] and captured > iface["snaplen"]):
+                            raise AnalysisError(f"Invalid PCAPNG record length at byte {block_offset}.")
+                        if captured > SNAPLEN:
+                            raise AnalysisError(
+                                f"Packet at byte {block_offset} contains {captured} captured bytes, exceeding "
+                                f"the analyzer's {SNAPLEN}-byte (1 MiB) per-packet safety limit. "
+                                "A larger declared snapshot limit is supported, but not oversized packets."
+                            )
+                        if 12 + 20 + captured > btotal:
+                            raise AnalysisError(f"Invalid PCAPNG packet length at byte {block_offset}.")
+                        packet = read(captured)
+                        if len(packet) != captured:
+                            raise AnalysisError(
+                                f"Incomplete packet at byte {block_offset}; file may still be recording."
+                            )
+                        timestamp = pcapng_timestamp(iface, ts_high, ts_low)
+                        process(block_offset, timestamp, captured, original, packet)
+                        end_block(20 + captured, btotal, block_offset)
+                    elif btype == 0x00000003:  # Simple Packet Block
+                        fields = read(4)
+                        if len(fields) != 4:
+                            raise AnalysisError(f"Incomplete PCAPNG simple packet block at byte {block_offset}.")
+                        if not interfaces:
+                            raise AnalysisError(
+                                f"PCAPNG simple packet block at byte {block_offset} has no interface definition."
+                            )
+                        original = struct.unpack(endian + "I", fields)[0]
+                        iface = interfaces[0]
+                        captured = min(original, iface["snaplen"]) if iface["snaplen"] else original
+                        captured = max(0, min(captured, btotal - 16))
+                        if captured > SNAPLEN:
+                            raise AnalysisError(
+                                f"Packet at byte {block_offset} contains {captured} captured bytes, exceeding "
+                                f"the analyzer's {SNAPLEN}-byte (1 MiB) per-packet safety limit."
+                            )
+                        packet = read(captured)
+                        if len(packet) != captured:
+                            raise AnalysisError(
+                                f"Incomplete packet at byte {block_offset}; file may still be recording."
+                            )
+                        process(block_offset, "", captured, original, packet)
+                        end_block(4 + captured, btotal, block_offset)
+                    else:
+                        end_block(0, btotal, block_offset)
+            else:
+                raise AnalysisError(
+                    "Unsupported or incomplete capture header. Expected classic USBPcap PCAP "
+                    "(link type 249) or PCAPNG; other capture formats are not supported."
+                )
             after = os.fstat(stream.fileno())
             if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
                 raise AnalysisError("Capture changed during analysis. Stop recording and analyze again.")

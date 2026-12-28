@@ -173,12 +173,19 @@ only as part of **Standard USB Validation**. USB-08 sends up to 100 malformed
 standard GET_DESCRIPTOR requests to the selected authorized device after explicit
 confirmation. It can disrupt a device; a compatible USB driver and unique, readable
 USB serial number are required. The report records real responses and stalls, not
-a security pass or comprehensive fuzzing coverage. Security case USB-25 offers
-read-only DFU interface evidence; its assessment remains BLOCKED because attack
-behavior and policy are not tested. Security entries whose current evidence
-overlapped standard validation have been removed; the distinct attacks they
-named have not been tested. The other listed spreadsheet cases are not implemented. See
-[TEST_PROFILES.md](TEST_PROFILES.md) for limitations and device requirements.
+a security pass or comprehensive fuzzing coverage. USB-07 sends a bounded set of
+malformed USB descriptor requests under the same confirmation and requirements.
+The read-only descriptor-evidence cases (USB-02, USB-03, USB-04, USB-21, USB-22,
+USB-23, USB-24 and USB-25) collect live descriptor evidence but keep a BLOCKED
+assessment, because the attack behavior and expected policy are not verified. The
+active serial cases (USB-11, USB-15, USB-16, USB-17, USB-18, USB-19 and USB-20)
+open the service port and report a valid unauthenticated reply as attack surface,
+never as a vulnerability; a state-changing command is sent only when the caller
+opts in (`active_write_opt_in`), and only a device acting on such a command is a
+confirmed vulnerability. Security entries whose current evidence overlapped
+standard validation have been removed; the distinct attacks they named have not
+been tested. See [TEST_PROFILES.md](TEST_PROFILES.md) for limitations and device
+requirements.
 
 ## 6. How to Run
 
@@ -214,7 +221,7 @@ preserves completed results. The standard suite does not repeat the checks.
 - **Separate profiles:** select the required stress, security, reconnect or stability profile, then click START TEST; review any confirmation first.
 - **Serial Console:** select it, click START TEST, configure device-specific framing, then Connect; a missing reply does not prove rejection.
 - **Packet analysis:** use Wireshark with USBPcap to capture authorized traffic,
-  stop recording, and save it as a classic USBPcap `.pcap` file, not PCAPNG.
+  stop recording, and save it as a USBPcap `.pcap` or `.pcapng` file.
   Open **USB PACKET ANALYSIS**, browse to the completed file, then click
   **Analyze and Save PDF/CSV**; select an observation row for packet evidence.
 
@@ -236,9 +243,11 @@ acceptance, firmware-signature enforcement or update success.
 
 ### Packet-analysis boundaries
 
-Classic USBPcap PCAP (link type 249) is supported, including Wireshark exports,
-both byte orders and microsecond/nanosecond timestamps. PCAPNG and other link
-types are not yet supported. Large declared snapshot limits are accepted;
+Both classic USBPcap PCAP and PCAPNG (link type 249) are supported, including
+Wireshark exports, both byte orders and microsecond/nanosecond timestamps.
+PCAPNG support reads Enhanced, obsolete and Simple Packet Blocks and honours each
+interface's declared timestamp resolution; multi-section files and non-USBPcap
+link types are rejected explicitly. Large declared snapshot limits are accepted;
 actual captured packets are limited to 1 MiB each.
 
 Analysis is local and read-only, labels observations by bus/address without

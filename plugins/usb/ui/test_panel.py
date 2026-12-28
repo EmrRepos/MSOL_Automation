@@ -11,8 +11,27 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Signal, Qt
 from core.test_runner import TestRunner
 from plugins.serial_console import SerialConsole
-from plugins.security_descriptor_evidence import DFUEntryEvidence
+from plugins.security_descriptor_evidence import (
+    DFUEntryEvidence,
+    DriverExploitationEvidence,
+    FirmwareUpdateEvidence,
+    DeviceImpersonationEvidence,
+    SecureBootRecoveryEvidence,
+    FirmwareDowngradeEvidence,
+    RuntimeFirmwareManipulationEvidence,
+    PersistentMalwareDeliveryEvidence,
+)
 from plugins.usb_protocol_fuzzing import USBProtocolFuzzing
+from plugins.malformed_descriptor_injection import MalformedDescriptorInjection
+from plugins.security_cases import (
+    UnauthorizedDeviceAccess,
+    UnauthorizedConfigurationChanges,
+    PrivilegeEscalation,
+    AuthenticationBypass,
+    ConfigurationExtraction,
+    CryptographicKeyExtraction,
+    SecurityControlBypass,
+)
 from core.test_suite import SUITE_NAME, STANDARD, STRESS
 from ui.suite_results_panel import SuiteResultsPanel
 from ui.dashboard_panel import DashboardPanel
@@ -21,22 +40,51 @@ from ui.dashboard_panel import DashboardPanel
 VALIDATION_CATEGORY = "Verification & Validation"
 SECURITY_CATEGORY = "Security Testing"
 SECURITY_CASES = (
-    "USB-02 - USB Driver Exploitation",
-    "USB-03 - Unauthorized Firmware Update",
-    "USB-04 - Device Impersonation",
-    "USB-07 - Malformed USB Descriptor Injection",
-    "USB-08 - USB Protocol Fuzzing",
-    "USB-11 - Unauthorized USB Device Access",
-    "USB-15 - Unauthorized USB Configuration Changes",
-    "USB-17 - Authentication Bypass via USB Commands",
-    "USB-18 - USB-Based Configuration Extraction",
-    "USB-19 - Cryptographic Key Extraction via USB",
-    "USB-20 - Security Control Bypass via USB",
-    "USB-22 - Firmware Downgrade Attack via USB",
-    "USB-25 - Unauthorized DFU Mode Entry",
+    DriverExploitationEvidence.name,
+    FirmwareUpdateEvidence.name,
+    DeviceImpersonationEvidence.name,
+    MalformedDescriptorInjection.name,
+    USBProtocolFuzzing.name,
+    UnauthorizedDeviceAccess.name,
+    UnauthorizedConfigurationChanges.name,
+    PrivilegeEscalation.name,
+    AuthenticationBypass.name,
+    ConfigurationExtraction.name,
+    CryptographicKeyExtraction.name,
+    SecurityControlBypass.name,
+    SecureBootRecoveryEvidence.name,
+    FirmwareDowngradeEvidence.name,
+    RuntimeFirmwareManipulationEvidence.name,
+    PersistentMalwareDeliveryEvidence.name,
+    DFUEntryEvidence.name,
 )
+# Read-only descriptor-evidence cases: runnable, but the security assessment
+# stays blocked because the attack itself is not verified.
 SECURITY_EVIDENCE_CASES = {
     DFUEntryEvidence.name,
+    DriverExploitationEvidence.name,
+    FirmwareUpdateEvidence.name,
+    DeviceImpersonationEvidence.name,
+    SecureBootRecoveryEvidence.name,
+    FirmwareDowngradeEvidence.name,
+    RuntimeFirmwareManipulationEvidence.name,
+    PersistentMalwareDeliveryEvidence.name,
+}
+# Active USB control-request probes: require an explicit hardware confirmation.
+ACTIVE_USB_CASES = {
+    USBProtocolFuzzing.name,
+    MalformedDescriptorInjection.name,
+}
+# Active serial command-channel cases: run like the named security reviews and
+# require a COM port.
+COMMAND_CHANNEL_CASES = {
+    UnauthorizedDeviceAccess.name,
+    UnauthorizedConfigurationChanges.name,
+    PrivilegeEscalation.name,
+    AuthenticationBypass.name,
+    ConfigurationExtraction.name,
+    CryptographicKeyExtraction.name,
+    SecurityControlBypass.name,
 }
 
 
@@ -152,10 +200,14 @@ class TestPanel(QGroupBox):
                          "Storage Exposure Review"):
                 self.profile.addItem(name, "available")
             for name in SECURITY_CASES:
-                if name == USBProtocolFuzzing.name:
+                if name in ACTIVE_USB_CASES:
                     availability = "active-fuzzing"
+                elif name in SECURITY_EVIDENCE_CASES:
+                    availability = "evidence-only"
+                elif name in COMMAND_CHANNEL_CASES:
+                    availability = "available"
                 else:
-                    availability = "evidence-only" if name in SECURITY_EVIDENCE_CASES else "not-implemented"
+                    availability = "not-implemented"
                 self.profile.addItem(name, availability)
         self.profile.blockSignals(False)
         self.update_selection()
@@ -179,11 +231,20 @@ class TestPanel(QGroupBox):
                 "the security assessment remains blocked because the attack is not verified."
             )
         elif availability == "active-fuzzing":
-            description = (
-                "Active hardware test: up to 100 malformed standard USB descriptor requests. "
-                "Requires a verifiable USB serial number and a compatible USB driver; "
-                "responses are evidence, not a security pass."
-            )
+            if self.profile.currentText() == MalformedDescriptorInjection.name:
+                description = (
+                    f"{self.profile.currentText()}\n"
+                    "Active hardware test: a bounded set of malformed standard USB descriptor requests. "
+                    "Requires a verifiable USB serial number and a compatible USB driver; "
+                    "responses are evidence, not a security pass."
+                )
+            else:
+                description = (
+                    f"{self.profile.currentText()}\n"
+                    "Active hardware test: up to 100 malformed standard USB descriptor requests. "
+                    "Requires a verifiable USB serial number and a compatible USB driver; "
+                    "responses are evidence, not a security pass."
+                )
         elif self.selected_device.get("discovery") == "usb" and availability == "available":
             description = "This workflow requires a COM port. Select a COM device to run it."
         elif self.category.currentText() == SECURITY_CATEGORY:
@@ -239,11 +300,21 @@ class TestPanel(QGroupBox):
             self.serial_console.close()
 
         suite = profile == SUITE_NAME
-        if profile == USBProtocolFuzzing.name and self.hardware_checkbox.isChecked():
+        if profile in ACTIVE_USB_CASES and self.hardware_checkbox.isChecked():
+            if profile == MalformedDescriptorInjection.name:
+                title = "Run malformed USB descriptor injection?"
+                message = (
+                    "A bounded set of malformed USB descriptor requests will be sent to the selected device. "
+                    "This may disrupt or disconnect it. Use only an authorized lab device. Continue?"
+                )
+            else:
+                title = "Run USB protocol fuzzing?"
+                message = (
+                    "Up to 100 malformed USB control requests will be sent to the selected device. "
+                    "This may disrupt or disconnect it. Use only an authorized lab device. Continue?"
+                )
             answer = QMessageBox.question(
-                self, "Run USB protocol fuzzing?",
-                "Up to 100 malformed USB control requests will be sent to the selected device. "
-                "This may disrupt or disconnect it. Use only an authorized lab device. Continue?",
+                self, title, message,
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )

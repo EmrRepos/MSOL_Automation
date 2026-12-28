@@ -313,5 +313,50 @@ class USBProtocolFuzzingTests(unittest.TestCase):
             self.assertIn("01 ff", csv_text)
 
 
+class MalformedDescriptorInjectionTests(unittest.TestCase):
+    def setUp(self):
+        import usb.core
+        from plugins.malformed_descriptor_injection import MALFORMED_REQUESTS
+
+        self.request_count = len(MALFORMED_REQUESTS)
+        self.usb_device = Mock(spec=usb.core.Device)
+        self.usb_device.iSerialNumber = 1
+        self.usb_device.ctrl_transfer.return_value = b"\x12\x01"
+        patches = (
+            patch("plugins.malformed_descriptor_injection.refresh_device"),
+            patch("plugins.malformed_descriptor_injection.verify_unique_usb_serial"),
+            patch("plugins.malformed_descriptor_injection.get_usb_backend", return_value=object()),
+            patch("usb.core.find", return_value=[self.usb_device]),
+            patch("usb.util.get_string", return_value="device-1"),
+            patch("usb.util.dispose_resources"),
+        )
+        self.mocks = [p.start() for p in patches]
+        for item in patches:
+            self.addCleanup(item.stop)
+
+    def test_sends_the_bounded_malformed_set_and_records_responses(self):
+        from plugins.malformed_descriptor_injection import MalformedDescriptorInjection, MALFORMED_REQUESTS
+
+        logger = Mock()
+        phases = []
+        result = MalformedDescriptorInjection().execute(DEVICE, logger, True, phase_callback=phases.append)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertEqual(result["total"], self.request_count)
+        calls = self.usb_device.ctrl_transfer.call_args_list
+        self.assertEqual(len(calls), self.request_count)
+        self.assertEqual([call.args for call in calls],
+                         [req[1:] for req in MALFORMED_REQUESTS])
+        self.assertTrue(all(call.kwargs == {"timeout": 1000} for call in calls))
+        self.assertEqual(len(phases), self.request_count)
+
+    def test_metadata_mode_and_missing_serial_send_nothing(self):
+        from plugins.malformed_descriptor_injection import MalformedDescriptorInjection
+
+        plugin = MalformedDescriptorInjection()
+        self.assertEqual(plugin.execute(DEVICE, Mock(), False)["status"], "BLOCKED")
+        self.assertEqual(plugin.execute(dict(DEVICE, serial="N/A"), Mock(), True)["status"], "BLOCKED")
+        self.usb_device.ctrl_transfer.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

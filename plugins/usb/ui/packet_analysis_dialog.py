@@ -59,8 +59,8 @@ class PacketAnalysisDialog(QDialog):
         self.report_paths = {}
         layout = QVBoxLayout(self)
         intro = QLabel(
-            "Capture USB traffic in Wireshark, stop recording, and save it as a classic "
-            "USBPcap .pcap file (not PCAPNG). Browse to the completed file, then analyze it. "
+            "Capture USB traffic in Wireshark, stop recording, and save it as a USBPcap "
+            ".pcap or .pcapng file. Browse to the completed file, then analyze it. "
             "Analysis is local and does not require administrator rights. "
             "Whole-hub scope: every observation is labelled by USB bus/address, not target identity. "
             "Findings are evidence for review, not proof of exploitability or a security pass. "
@@ -107,7 +107,8 @@ class PacketAnalysisDialog(QDialog):
 
     def browse_capture(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Completed USBPcap capture", self.source_box.text(), "USBPcap (*.pcap)",
+            self, "Completed USBPcap capture", self.source_box.text(),
+            "USBPcap captures (*.pcap *.pcapng)",
         )
         if path:
             self.source_box.setText(path)
