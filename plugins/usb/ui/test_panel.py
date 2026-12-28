@@ -16,17 +16,13 @@ from plugins.security_descriptor_evidence import (
     DriverExploitationEvidence,
     FirmwareUpdateEvidence,
     DeviceImpersonationEvidence,
-    SecureBootRecoveryEvidence,
     FirmwareDowngradeEvidence,
-    RuntimeFirmwareManipulationEvidence,
-    PersistentMalwareDeliveryEvidence,
 )
 from plugins.usb_protocol_fuzzing import USBProtocolFuzzing
 from plugins.malformed_descriptor_injection import MalformedDescriptorInjection
 from plugins.security_cases import (
     UnauthorizedDeviceAccess,
     UnauthorizedConfigurationChanges,
-    PrivilegeEscalation,
     AuthenticationBypass,
     ConfigurationExtraction,
     CryptographicKeyExtraction,
@@ -47,15 +43,11 @@ SECURITY_CASES = (
     USBProtocolFuzzing.name,
     UnauthorizedDeviceAccess.name,
     UnauthorizedConfigurationChanges.name,
-    PrivilegeEscalation.name,
     AuthenticationBypass.name,
     ConfigurationExtraction.name,
     CryptographicKeyExtraction.name,
     SecurityControlBypass.name,
-    SecureBootRecoveryEvidence.name,
     FirmwareDowngradeEvidence.name,
-    RuntimeFirmwareManipulationEvidence.name,
-    PersistentMalwareDeliveryEvidence.name,
     DFUEntryEvidence.name,
 )
 # Read-only descriptor-evidence cases: runnable, but the security assessment
@@ -65,10 +57,7 @@ SECURITY_EVIDENCE_CASES = {
     DriverExploitationEvidence.name,
     FirmwareUpdateEvidence.name,
     DeviceImpersonationEvidence.name,
-    SecureBootRecoveryEvidence.name,
     FirmwareDowngradeEvidence.name,
-    RuntimeFirmwareManipulationEvidence.name,
-    PersistentMalwareDeliveryEvidence.name,
 }
 # Active USB control-request probes: require an explicit hardware confirmation.
 ACTIVE_USB_CASES = {
@@ -80,7 +69,6 @@ ACTIVE_USB_CASES = {
 COMMAND_CHANNEL_CASES = {
     UnauthorizedDeviceAccess.name,
     UnauthorizedConfigurationChanges.name,
-    PrivilegeEscalation.name,
     AuthenticationBypass.name,
     ConfigurationExtraction.name,
     CryptographicKeyExtraction.name,

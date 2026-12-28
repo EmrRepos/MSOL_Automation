@@ -64,7 +64,7 @@ the matched profile's serial settings. It sends no commands. Opening the port
 may change serial control lines; silence or inaccessible serial access is BLOCKED.
 Received data does not prove command acceptance.
 
-The Security Testing category lists 17 spreadsheet cases. USB-01, USB-05, USB-06,
+The Security Testing category lists 13 spreadsheet cases. USB-01, USB-05, USB-06,
 USB-09, USB-10, USB-12, USB-13 and USB-14 were removed because their current
 evidence overlaps standard validation; the distinct attacks they named have not
 been tested. USB-25 can collect read-only live DFU interface evidence for a
@@ -83,16 +83,17 @@ device. USB-07 follows the same model with a bounded set of malformed descriptor
 requests (invalid descriptor types, out-of-range indices and oversized lengths).
 The remaining spreadsheet cases are now implemented in two honest families and are
 distinct from the three named security reviews. The read-only descriptor-evidence
-cases (USB-02, USB-03, USB-04, USB-21, USB-22, USB-23, USB-24) collect live
-descriptor evidence (bound interface classes, DFU/recovery and mass-storage
-interfaces, self-asserted identity, firmware release) and stay BLOCKED because the
+cases (USB-02, USB-03, USB-04, USB-22) collect live
+descriptor evidence (bound interface classes, DFU interfaces, self-asserted identity, firmware release) and stay BLOCKED because the
 attack itself is not verified and nothing is written to the device. The active
-serial cases (USB-11, USB-15, USB-16, USB-17, USB-18, USB-19, USB-20) open the
+serial cases (USB-11, USB-15, USB-17, USB-18, USB-19, USB-20) open the
 service port and report a valid unauthenticated reply as attack surface, not a
 vulnerability; a state-changing command is withheld unless the caller opts in
-(`active_write_opt_in`), and only a device acting on an unauthenticated
-state-changing command is reported as a confirmed vulnerability that fails the
-case. Select **USB devices** to discover non-COM devices; the active serial cases
+(`active_write_opt_in`), and only a verified acknowledgement of an
+unauthenticated state-changing command is a confirmed vulnerability that fails the
+case. Serial cases and the CDC, HID and Storage reviews report BLOCKED, not PASS, when any
+check was not run or could not be verified. A rejected write is not a vulnerability.
+Select **USB devices** to discover non-COM devices; the active serial cases
 still require COM selection. Driver restrictions or missing/ambiguous identity can
 prevent collection.
 

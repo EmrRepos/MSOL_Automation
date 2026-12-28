@@ -110,37 +110,6 @@ class FirmwareUpdateEvidence(InterfaceSecurityEvidence):
     )
 
 
-class RuntimeFirmwareManipulationEvidence(InterfaceSecurityEvidence):
-    name = "USB-23 - Runtime Firmware Manipulation via USB"
-    interface_class = 0xFE
-    interface_subclass = 0x01
-    interface_label = "runtime firmware (DFU)"
-    limitation = (
-        "The presence of a DFU/runtime interface does not prove that firmware can be altered at runtime; "
-        "no firmware write or manipulation was attempted."
-    )
-
-
-class SecureBootRecoveryEvidence(InterfaceSecurityEvidence):
-    name = "USB-21 - Secure Boot Manipulation via USB Recovery Interface"
-    interface_class = 0xFE
-    interface_label = "DFU/recovery"
-    limitation = (
-        "A recovery/DFU interface does not prove that secure boot can be manipulated; "
-        "no recovery-mode entry or boot-configuration change was attempted."
-    )
-
-
-class PersistentMalwareDeliveryEvidence(InterfaceSecurityEvidence):
-    name = "USB-24 - Persistent Malware Delivery via USB"
-    interface_class = 0x08
-    interface_label = "mass-storage delivery"
-    limitation = (
-        "A mass-storage interface is a potential file-delivery surface; it does not prove that persistent "
-        "content was or can be written. No data was written to the device."
-    )
-
-
 # Human-readable names for the standard USB interface classes a host binds a
 # driver to. Used only to describe observed attack surface, never to claim a
 # driver is exploitable.

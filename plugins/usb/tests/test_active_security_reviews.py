@@ -18,7 +18,7 @@ def sink():
 
 
 def assert_contract(testcase, result):
-    testcase.assertIn(result["status"], ("PASS", "FAIL"))
+    testcase.assertIn(result["status"], ("PASS", "FAIL", "BLOCKED"))
     testcase.assertIsInstance(result["passed"], int)
     testcase.assertIsInstance(result["total"], int)
     testcase.assertIsInstance(result["details"], list)
@@ -69,12 +69,12 @@ class FindingModelTests(unittest.TestCase):
         report.add(Finding("ctx", severity=INFO, status=CONFIRMED))
         report.add(Finding("maybe", severity=MEDIUM, status=INCONCLUSIVE))
         result = report.result()
-        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["status"], "BLOCKED")
 
         report.add(Finding("vuln", severity=MEDIUM, status=CONFIRMED))
         result = report.result()
         self.assertEqual(result["status"], "FAIL")
-        self.assertEqual(result["total"] - result["passed"], 1)
+        self.assertEqual((result["passed"], result["total"]), (1, 3))
 
 
 class CDCActiveProbeTests(unittest.TestCase):
@@ -89,7 +89,7 @@ class CDCActiveProbeTests(unittest.TestCase):
         logs, logger = sink()
         result = CDCSecurityReview().execute(self.device, logger, use_hardware=False)
         assert_contract(self, result)
-        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["status"], "BLOCKED")
         self.assertTrue(any("not actively tested" in d.lower() for d in result["details"]))
 
     def run_modbus_probe(self, response):
@@ -113,7 +113,7 @@ class CDCActiveProbeTests(unittest.TestCase):
     def test_modbus_exception_reports_rejection_not_a_successful_read(self):
         result, joined = self.run_modbus_probe(bytes.fromhex("6f 91 01 ed 8d"))
         assert_contract(self, result)
-        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["status"], "BLOCKED")
         self.assertIn("illegal function", joined.lower())
         self.assertIn("rejected", joined.lower())
         self.assertIn("6f 11 ec 4c", joined)
@@ -125,7 +125,7 @@ class CDCActiveProbeTests(unittest.TestCase):
 
     def test_other_modbus_exception_does_not_claim_unsupported_function(self):
         result, joined = self.run_modbus_probe(self.modbus_frame("6f 91 02"))
-        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["status"], "BLOCKED")
         self.assertIn("code 0x02", joined)
         self.assertNotIn("illegal function", joined.lower())
         self.assertNotIn("[SURFACE]", joined)
@@ -150,7 +150,7 @@ class CDCActiveProbeTests(unittest.TestCase):
         for label, response in cases.items():
             with self.subTest(label=label):
                 result, joined = self.run_modbus_probe(response)
-                self.assertEqual(result["status"], "PASS")
+                self.assertEqual(result["status"], "BLOCKED")
                 self.assertIn("[INCONCLUSIVE]", joined)
                 self.assertNotIn("[SURFACE]", joined)
                 self.assertNotIn("[VULN]", joined)
@@ -169,7 +169,7 @@ class CDCActiveProbeTests(unittest.TestCase):
             ),
         ):
             result = CDCSecurityReview().execute(self.device, logger, use_hardware=True)
-        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["status"], "BLOCKED")
         self.assertIn("command acceptance is not verified", "\n".join(logs).lower())
         self.assertNotIn("[SURFACE]", "\n".join(logs))
 
@@ -194,13 +194,13 @@ class CDCActiveProbeTests(unittest.TestCase):
         self.assertEqual(tx.call_count, 1)
         joined = "\n".join(logs)
         self.assertIn("opt-in required", joined.lower())
-        self.assertEqual(result["status"], "PASS")  # nothing confirmed as a vuln
+        self.assertEqual(result["status"], "BLOCKED")  # nothing confirmed as a vuln
 
     def test_state_changing_command_accepted_is_confirmed_vulnerability(self):
         logs, logger = sink()
         device = dict(self.device, active_write_opt_in=True)
         profile = {"commands": [
-            {"name": "write preset", "payload": "hex:6f 06", "state_changing": True},
+            {"name": "write preset", "payload": "hex:6f 06", "protocol": "modbus_rtu", "state_changing": True},
         ]}
         with (
             patch("plugins.cdc_security_review._hw.cdc_check", return_value=(True, "port_accessible")),
@@ -208,7 +208,7 @@ class CDCActiveProbeTests(unittest.TestCase):
             patch("plugins.cdc_security_review._profiles.serial_settings", return_value={}),
             patch(
                 "plugins.cdc_security_review._hw.serial_transaction",
-                return_value=(True, {"request": "6f 06 ..", "response": "6f 06 ok", "response_len": 4}),
+                return_value=(True, {"request": "6f 06 ..", "response": "6f 06 ok", "response_len": 4, "crc_ok": True}),
             ) as tx,
         ):
             result = CDCSecurityReview().execute(device, logger, use_hardware=True)
@@ -231,7 +231,7 @@ class CDCActiveProbeTests(unittest.TestCase):
         ):
             result = CDCSecurityReview().execute(self.device, logger, use_hardware=True)
         assert_contract(self, result)
-        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["status"], "BLOCKED")
         self.assertNotIn("accepts and responds", "\n".join(logs))
 
     def test_unprofiled_device_does_not_send_arbitrary_bytes(self):
@@ -276,7 +276,7 @@ class HIDActiveProbeTests(unittest.TestCase):
         with patch("plugins.hid_attack_surface_review._hw.read_descriptors", return_value=(True, desc)):
             result = HIDAttackSurfaceReview().execute(self.device, logger, use_hardware=True)
         assert_contract(self, result)
-        self.assertEqual(result["status"], "PASS")  # nothing confirmed
+        self.assertEqual(result["status"], "BLOCKED")  # nothing confirmed
         self.assertIn("[INCONCLUSIVE]", "\n".join(logs))
         self.assertNotIn("[VULN]", "\n".join(logs))
 
@@ -284,6 +284,7 @@ class HIDActiveProbeTests(unittest.TestCase):
         logs, logger = sink()
         result = HIDAttackSurfaceReview().execute(self.device, logger, use_hardware=False)
         assert_contract(self, result)
+        self.assertEqual((result["status"], result["passed"]), ("BLOCKED", 0))
         self.assertIn("[POTENTIAL]", "\n".join(logs))
         self.assertIn("not actively verified", "\n".join(logs).lower())
 
@@ -311,6 +312,14 @@ class StorageActiveProbeTests(unittest.TestCase):
         self.assertIn("Mass Storage interface", joined)
         self.assertNotIn("[VULN]", joined)
 
+    def test_unverified_storage_is_blocked(self):
+        dev = {"name": "USB Flash Disk", "vid": "0781", "pid": "5567", "usb_class": "Mass Storage"}
+        with patch("plugins.storage_exposure_review._hw.read_descriptors", return_value=(False, {"error": "x"})):
+            for hardware in (False, True):
+                with self.subTest(hardware=hardware):
+                    result = StorageExposureReview().execute(dev, sink()[1], use_hardware=hardware)
+                    self.assertEqual((result["status"], result["passed"]), ("BLOCKED", 0))
+
     def test_non_storage_not_affected(self):
         logs, logger = sink()
         dev = {"name": "Webcam", "vid": "0BDA", "pid": "5570", "usb_class": "Video", "status": "Connected"}
@@ -320,7 +329,7 @@ class StorageActiveProbeTests(unittest.TestCase):
 
 
 class CommandChannelCaseTests(unittest.TestCase):
-    """Active serial security cases (USB-11, 15, 16, 17, 18, 19, 20)."""
+    """Active serial security cases (USB-11, 15, 17, 18, 19, 20)."""
 
     def setUp(self):
         self.device = {
@@ -352,7 +361,7 @@ class CommandChannelCaseTests(unittest.TestCase):
         logs, logger = sink()
         result = AuthenticationBypass().execute(self.device, logger, use_hardware=False)
         assert_contract(self, result)
-        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["status"], "BLOCKED")
         self.assertIn("[INCONCLUSIVE]", "\n".join(logs))
         self.assertIn("not actively tested", "\n".join(logs).lower())
 
@@ -361,14 +370,14 @@ class CommandChannelCaseTests(unittest.TestCase):
         logs, logger = sink()
         result = UnauthorizedDeviceAccess().execute(dict(self.device, port="N/A"), logger, use_hardware=True)
         assert_contract(self, result)
-        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["status"], "BLOCKED")
         self.assertIn("[INCONCLUSIVE]", "\n".join(logs))
 
     def test_valid_identification_reply_is_attack_surface(self):
         from plugins.security_cases import AuthenticationBypass
         result, joined, _ = self.run_probe(AuthenticationBypass(), self.modbus_frame("6f 11 02 42 ff"))
         assert_contract(self, result)
-        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["status"], "BLOCKED")
         self.assertIn("[SURFACE]", joined)
         self.assertIn("no authentication step", joined)
         self.assertNotIn("[VULN]", joined)
@@ -376,7 +385,7 @@ class CommandChannelCaseTests(unittest.TestCase):
     def test_modbus_exception_is_a_response_not_a_surface(self):
         from plugins.security_cases import UnauthorizedDeviceAccess
         result, joined, _ = self.run_probe(UnauthorizedDeviceAccess(), bytes.fromhex("6f 91 01 ed 8d"))
-        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["status"], "BLOCKED")
         self.assertIn("Modbus exception", joined)
         self.assertNotIn("[SURFACE]", joined)
         self.assertNotIn("[VULN]", joined)
@@ -384,7 +393,7 @@ class CommandChannelCaseTests(unittest.TestCase):
     def test_key_extraction_sends_nothing_without_a_key_command(self):
         from plugins.security_cases import CryptographicKeyExtraction
         result, joined, serial_port = self.run_probe(CryptographicKeyExtraction(), b"")
-        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["status"], "BLOCKED")
         self.assertIn("no suitable command", joined.lower())
         serial_port.write.assert_not_called()
 
@@ -403,7 +412,7 @@ class CommandChannelCaseTests(unittest.TestCase):
             result = UnauthorizedConfigurationChanges().execute(self.device, logger, use_hardware=True)
         assert_contract(self, result)
         tx.assert_not_called()
-        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["status"], "BLOCKED")
         self.assertIn("opt-in required", "\n".join(logs).lower())
 
     def test_config_change_accepted_under_optin_is_confirmed_vulnerability(self):
@@ -411,14 +420,14 @@ class CommandChannelCaseTests(unittest.TestCase):
         logs, logger = sink()
         device = dict(self.device, active_write_opt_in=True)
         profile = {"commands": [
-            {"name": "write preset", "payload": "hex:6f 06", "state_changing": True},
+            {"name": "write preset", "payload": "hex:6f 06", "protocol": "modbus_rtu", "state_changing": True},
         ]}
         with (
             patch("plugins.security_cases._hw.cdc_check", return_value=(True, "port_accessible")),
             patch("plugins.security_cases._profiles.find_profile", return_value=profile),
             patch("plugins.security_cases._profiles.serial_settings", return_value={}),
             patch("plugins.security_cases._hw.serial_transaction",
-                  return_value=(True, {"request": "6f 06", "response": "6f 06 ok", "response_len": 4})) as tx,
+                  return_value=(True, {"request": "6f 06", "response": "6f 06 ok", "response_len": 4, "crc_ok": True})) as tx,
         ):
             result = UnauthorizedConfigurationChanges().execute(device, logger, use_hardware=True)
         assert_contract(self, result)
@@ -428,9 +437,44 @@ class CommandChannelCaseTests(unittest.TestCase):
         self.assertIn("[VULN]", joined)
         self.assertIn("without authentication", joined.lower())
 
+    def test_unauthenticated_reachability_alone_can_pass(self):
+        from plugins.security_cases import UnauthorizedDeviceAccess
+        result, joined, _ = self.run_probe(UnauthorizedDeviceAccess(), self.modbus_frame("6f 11 02 42 ff"))
+        self.assertEqual(result["status"], "PASS")
+        self.assertIn("[SURFACE]", joined)
+
+    def test_write_replies_in_both_reviews(self):
+        from plugins.security_cases import UnauthorizedConfigurationChanges
+        request = self.modbus_frame("6f 10 00 01 00 01 02 00 01")
+        modbus = {"name": "w", "payload": request, "protocol": "modbus_rtu", "state_changing": True}
+        plain = {"name": "w", "payload": "SET", "state_changing": True}
+        expected = dict(plain, expect="OK")
+        cases = (
+            ("rejected", modbus, self.modbus_frame("6f 90 01"), "PASS", "rejected"),
+            ("ambiguous exception", modbus, self.modbus_frame("6f 90 05"), "BLOCKED", "verified"),
+            ("bad crc", modbus, b"\x6f\x10\x00\x01\x00\x01\x00\x00", "BLOCKED", "verified"),
+            ("echo only", modbus, request, "BLOCKED", "verified"),
+            ("silence", modbus, b"", "BLOCKED", "verified"),
+            ("unknown text", plain, b"ERROR", "BLOCKED", "verified"),
+            ("wrong ack", expected, b"ERROR", "BLOCKED", "verified"),
+            ("modbus ack", modbus, self.modbus_frame("6f 10 00 01 00 01"), "FAIL", "[VULN]"),
+            ("text ack", expected, b"OK", "FAIL", "[VULN]"),
+        )
+        device = dict(self.device, active_write_opt_in=True)
+        for label, command, response, status, text in cases:
+            for review in (UnauthorizedConfigurationChanges(), CDCSecurityReview()):
+                with self.subTest(label=label, review=review.name), patch(
+                    "core.device_profile.find_profile", return_value={"commands": [command]}
+                ), patch("core.hardware_helpers.cdc_check", return_value=(True, "open")):
+                    result, joined, _ = self.run_probe(review, response, device)
+                    self.assertEqual(result["status"], status)
+                    self.assertIn(text, joined)
+                    if status != "FAIL":
+                        self.assertNotIn("[VULN]", joined)
+
 
 class DescriptorEvidenceCaseTests(unittest.TestCase):
-    """Read-only descriptor-evidence cases (USB-02, 03, 04, 21, 22, 23, 24)."""
+    """Read-only descriptor-evidence cases (USB-02, 03, 04, 22)."""
 
     DEVICE = {"name": "Dev", "vid": "15A2", "pid": "0400", "serial": "SN-1",
               "usb_backed": True, "status": "Connected"}
@@ -482,13 +526,6 @@ class DescriptorEvidenceCaseTests(unittest.TestCase):
         result, joined = self.collect(FirmwareUpdateEvidence(), info)
         self.assertEqual(result["status"], "BLOCKED")
         self.assertIn("firmware-update (DFU)", joined)
-
-    def test_persistent_malware_delivery_detects_mass_storage(self):
-        from plugins.security_descriptor_evidence import PersistentMalwareDeliveryEvidence
-        info = self.base_info(interfaces=[{"bInterfaceNumber": 0, "bInterfaceClass": 0x08}])
-        result, joined = self.collect(PersistentMalwareDeliveryEvidence(), info)
-        self.assertEqual(result["status"], "BLOCKED")
-        self.assertIn("mass-storage delivery", joined)
 
 
 class CrashSafetyTests(unittest.TestCase):

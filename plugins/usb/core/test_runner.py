@@ -28,17 +28,13 @@ from plugins.security_descriptor_evidence import (
     DriverExploitationEvidence,
     FirmwareUpdateEvidence,
     DeviceImpersonationEvidence,
-    SecureBootRecoveryEvidence,
     FirmwareDowngradeEvidence,
-    RuntimeFirmwareManipulationEvidence,
-    PersistentMalwareDeliveryEvidence,
 )
 from plugins.usb_protocol_fuzzing import USBProtocolFuzzing
 from plugins.malformed_descriptor_injection import MalformedDescriptorInjection
 from plugins.security_cases import (
     UnauthorizedDeviceAccess,
     UnauthorizedConfigurationChanges,
-    PrivilegeEscalation,
     AuthenticationBypass,
     ConfigurationExtraction,
     CryptographicKeyExtraction,
@@ -53,14 +49,10 @@ _SECURITY_CASE_PLUGINS = (
     DriverExploitationEvidence,
     FirmwareUpdateEvidence,
     DeviceImpersonationEvidence,
-    SecureBootRecoveryEvidence,
     FirmwareDowngradeEvidence,
-    RuntimeFirmwareManipulationEvidence,
-    PersistentMalwareDeliveryEvidence,
     MalformedDescriptorInjection,
     UnauthorizedDeviceAccess,
     UnauthorizedConfigurationChanges,
-    PrivilegeEscalation,
     AuthenticationBypass,
     ConfigurationExtraction,
     CryptographicKeyExtraction,

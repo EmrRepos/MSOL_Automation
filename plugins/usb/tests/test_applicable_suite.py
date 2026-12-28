@@ -1065,11 +1065,11 @@ class SuiteRunnerAndUITests(unittest.TestCase):
 
         panel.category.setCurrentText(SECURITY_CATEGORY)
         self.assertEqual(panel.profile.findText(SUITE_NAME), -1)
-        self.assertEqual(panel.profile.count(), 20)
+        self.assertEqual(panel.profile.count(), 16)
         for number in range(1, 26):
             index = next((i for i in range(panel.profile.count())
                           if panel.profile.itemText(i).startswith(f"USB-{number:02} - ")), -1)
-            if number in (1, 5, 6, 9, 10, 12, 13, 14):
+            if number in (1, 5, 6, 9, 10, 12, 13, 14, 16, 21, 23, 24):
                 self.assertEqual(index, -1)
                 continue
             self.assertNotEqual(index, -1)
@@ -1080,7 +1080,7 @@ class SuiteRunnerAndUITests(unittest.TestCase):
                 self.assertIn("malformed", panel.selection_description.text())
             elif number == 8:
                 self.assertIn("100 malformed", panel.selection_description.text())
-            elif number in (11, 15, 16, 17, 18, 19, 20):
+            elif number in (11, 15, 17, 18, 19, 20):
                 self.assertIn("security review", panel.selection_description.text())
             else:
                 self.assertIn("evidence collection only", panel.selection_description.text())

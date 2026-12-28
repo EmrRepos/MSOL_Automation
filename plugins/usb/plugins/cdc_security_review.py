@@ -16,6 +16,28 @@ from core.findings import (
 )
 
 
+def classify_write_result(command, sent_ok, result):
+    """
+    Return (outcome, reason) for a state-changing probe.
+
+    ``accepted`` needs a validated positive acknowledgement and ``rejected`` an
+    explicit refusal. Silence, invalid replies, echoes and unrecognised bytes
+    prove neither, so they are ``unverified``.
+    """
+    if not sent_ok:
+        return "unverified", result.get("error", "no verified reply")
+    exception = result.get("modbus_exception")
+    if exception in (0x01, 0x02, 0x03):
+        return "rejected", f"Modbus exception 0x{exception:02X}"
+    if exception is not None:
+        return "unverified", f"Modbus exception 0x{exception:02X} does not show whether the write was applied"
+    if command.get("protocol") == "modbus_rtu" and result.get("crc_ok") is True:
+        return "accepted", "valid Modbus reply to the write request"
+    if result.get("expect_matched"):
+        return "accepted", "documented acknowledgement received"
+    return "unverified", "reply is not a recognised acknowledgement"
+
+
 class CDCSecurityReview(TestPlugin):
     """
     Active serial-exposure review.
@@ -231,7 +253,7 @@ class CDCSecurityReview(TestPlugin):
                     report.add(Finding(
                         title=f"Service port returned a Modbus exception: {description}",
                         severity=INFO,
-                        status=CONFIRMED,
+                        status=INCONCLUSIVE,
                         evidence=evidence,
                         impact=(
                             "A matching, CRC-valid exception response was "
@@ -263,7 +285,7 @@ class CDCSecurityReview(TestPlugin):
                 report.add(Finding(
                     title="Serial data received after a read-only probe",
                     severity=INFO,
-                    status=CONFIRMED,
+                    status=INCONCLUSIVE,
                     evidence=evidence,
                     impact=(
                         "The response was not interpreted as a specific "
@@ -355,7 +377,7 @@ class CDCSecurityReview(TestPlugin):
             )
 
             try:
-                _sent_ok, result = self._send(port, command, settings, logger)
+                sent_ok, result = self._send(port, command, settings, logger)
             except Exception as ex:
                 report.add(Finding(
                     title="State-changing probe could not be completed",
@@ -365,9 +387,9 @@ class CDCSecurityReview(TestPlugin):
                 ))
                 continue
 
-            accepted = result.get("response_len") or result.get("expect_matched")
+            outcome, reason = classify_write_result(command, sent_ok, result)
 
-            if accepted:
+            if outcome == "accepted":
                 report.add(Finding(
                     title="Device acts on unauthenticated state-changing "
                           "commands",
@@ -378,8 +400,8 @@ class CDCSecurityReview(TestPlugin):
                         f"TX: {result.get('request', '')}",
                         f"RX: {result.get('response', '')}"
                         f" ({result.get('response_len', 0)} bytes)",
-                        "The device accepted and acted on a state-changing "
-                        "request with no authentication step.",
+                        "The device acknowledged a state-changing request "
+                        "with no authentication step.",
                     ],
                     impact=(
                         "Security boundary crossed: any host that can open "
@@ -390,12 +412,16 @@ class CDCSecurityReview(TestPlugin):
                                 "state-changing commands on the service port.",
                 ))
             else:
+                rejected = outcome == "rejected"
                 report.add(Finding(
-                    title="Device did not act on the state-changing probe",
-                    severity=INFO,
-                    status=NOT_AFFECTED,
+                    title="Device rejected the state-changing probe" if rejected
+                          else "State-changing probe result could not be verified",
+                    severity=INFO if rejected else MEDIUM,
+                    status=NOT_AFFECTED if rejected else INCONCLUSIVE,
                     evidence=[
                         f"Probe: {label}",
-                        f"Result: {result.get('error', 'no effect observed')}",
+                        f"TX: {result.get('request', '')}",
+                        f"RX: {result.get('response', '')}",
+                        f"Result: {reason}",
                     ],
                 ))

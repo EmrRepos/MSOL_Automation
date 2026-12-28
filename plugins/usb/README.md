@@ -175,14 +175,16 @@ confirmation. It can disrupt a device; a compatible USB driver and unique, reada
 USB serial number are required. The report records real responses and stalls, not
 a security pass or comprehensive fuzzing coverage. USB-07 sends a bounded set of
 malformed USB descriptor requests under the same confirmation and requirements.
-The read-only descriptor-evidence cases (USB-02, USB-03, USB-04, USB-21, USB-22,
-USB-23, USB-24 and USB-25) collect live descriptor evidence but keep a BLOCKED
+The read-only descriptor-evidence cases (USB-02, USB-03, USB-04, USB-22 and
+USB-25) collect live descriptor evidence but keep a BLOCKED
 assessment, because the attack behavior and expected policy are not verified. The
-active serial cases (USB-11, USB-15, USB-16, USB-17, USB-18, USB-19 and USB-20)
+active serial cases (USB-11, USB-15, USB-17, USB-18, USB-19 and USB-20)
 open the service port and report a valid unauthenticated reply as attack surface,
 never as a vulnerability; a state-changing command is sent only when the caller
-opts in (`active_write_opt_in`), and only a device acting on such a command is a
-confirmed vulnerability. Security entries whose current evidence overlapped
+opts in (`active_write_opt_in`), and only a verified acknowledgement of such a command is a
+confirmed vulnerability. Serial cases and the CDC, HID and Storage reviews report BLOCKED, not PASS, when any
+check was not run or could not be verified. A rejected write is not a vulnerability.
+Security entries whose current evidence overlapped
 standard validation have been removed; the distinct attacks they named have not
 been tested. See [TEST_PROFILES.md](TEST_PROFILES.md) for limitations and device
 requirements.

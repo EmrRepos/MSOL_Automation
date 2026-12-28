@@ -16,8 +16,9 @@ ROOT = Path(__file__).resolve().parents[1]
 CORE_MODULES = {
     "com_port_manager", "database", "device_manager", "device_profile",
     "findings", "hardware_helpers", "packet_analysis",
-    "report_generator", "report_paths", "serial_evidence", "test_runner",
+    "reconnect_cycles", "report_generator", "report_paths", "serial_evidence", "test_runner",
     "test_suite", "theme", "usb_class_mapper",
+    "usb_device_manager",
 }
 
 

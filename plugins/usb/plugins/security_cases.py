@@ -15,7 +15,8 @@ firm rules as :class:`plugins.cdc_security_review.CDCSecurityReview`:
 * A confirmed capability is ATTACK_SURFACE, not a vulnerability. Only a device
   acting on an unauthenticated state-changing command (or returning secret
   material it should not) is a CONFIRMED VULNERABILITY that fails the review.
-  Anything that cannot be proven is INCONCLUSIVE.
+  Anything that cannot be proven is INCONCLUSIVE, and a case with an
+  inconclusive check and no confirmed vulnerability is BLOCKED, never PASS.
 
 The device-specific protocol knowledge (which bytes are safe to send) lives in
 device profiles, exactly as for the existing reviews, so no case fabricates or
@@ -23,7 +24,7 @@ sends arbitrary bytes to an unprofiled device.
 """
 
 from plugins.base import TestPlugin
-from plugins.cdc_security_review import CDCSecurityReview
+from plugins.cdc_security_review import CDCSecurityReview, classify_write_result
 
 from core import device_profile as _profiles
 from core import hardware_helpers as _hw
@@ -238,7 +239,7 @@ class CommandChannelCase(TestPlugin):
                     report.add(Finding(
                         title=f"Service port responded with a Modbus exception: {description}",
                         severity=INFO,
-                        status=CONFIRMED,
+                        status=INCONCLUSIVE,
                         evidence=evidence,
                         impact=(
                             "A matching, CRC-valid exception response was received; no successful data "
@@ -252,7 +253,7 @@ class CommandChannelCase(TestPlugin):
             report.add(Finding(
                 title="Serial data received after a read-only probe",
                 severity=INFO,
-                status=CONFIRMED,
+                status=INCONCLUSIVE,
                 evidence=evidence,
                 impact=(
                     "The response was not interpreted as a specific protocol reply; command acceptance "
@@ -286,6 +287,12 @@ class CommandChannelCase(TestPlugin):
 
     def _probe_state_changing(self, device, commands, port, settings, report, logger):
         if not commands:
+            report.add(Finding(
+                title=f"{self.name}: state-changing acceptance not tested",
+                severity=INFO,
+                status=INCONCLUSIVE,
+                evidence=["No state-changing command is defined for this device; no write was sent."],
+            ))
             return
 
         if not bool(device.get("active_write_opt_in")):
@@ -310,7 +317,7 @@ class CommandChannelCase(TestPlugin):
             logger(f"[WARN] Active WRITE probe (opt-in) : sending state-changing '{label}'")
 
             try:
-                _sent_ok, result = _send(port, command, settings, logger)
+                sent_ok, result = _send(port, command, settings, logger)
             except Exception as ex:
                 report.add(Finding(
                     title=f"{self.name}: state-changing probe could not be completed",
@@ -320,8 +327,8 @@ class CommandChannelCase(TestPlugin):
                 ))
                 continue
 
-            accepted = result.get("response_len") or result.get("expect_matched")
-            if accepted:
+            outcome, reason = classify_write_result(command, sent_ok, result)
+            if outcome == "accepted":
                 report.add(Finding(
                     title=self.state_title,
                     severity=HIGH,
@@ -332,19 +339,23 @@ class CommandChannelCase(TestPlugin):
                         f"TX: {result.get('request', '')}",
                         f"RX: {result.get('response', '')}"
                         f" ({result.get('response_len', 0)} bytes)",
-                        "The device accepted and acted on a state-changing request with no authentication step.",
+                        "The device acknowledged a state-changing request with no authentication step.",
                     ],
                     impact=self.state_impact,
                     remediation=self.state_remediation,
                 ))
             else:
+                rejected = outcome == "rejected"
                 report.add(Finding(
-                    title=f"{self.name}: device did not act on the state-changing probe",
-                    severity=INFO,
-                    status=NOT_AFFECTED,
+                    title=f"{self.name}: device rejected the state-changing probe" if rejected
+                          else f"{self.name}: state-changing probe result could not be verified",
+                    severity=INFO if rejected else MEDIUM,
+                    status=NOT_AFFECTED if rejected else INCONCLUSIVE,
                     evidence=[
                         f"Probe: {label}",
-                        f"Result: {result.get('error', 'no effect observed')}",
+                        f"TX: {result.get('request', '')}",
+                        f"RX: {result.get('response', '')}",
+                        f"Result: {reason}",
                     ],
                 ))
 
@@ -366,18 +377,6 @@ class UnauthorizedConfigurationChanges(CommandChannelCase):
     state_impact = (
         "Security boundary crossed: any host that can open this COM port can change the device's "
         "configuration without authentication."
-    )
-
-
-class PrivilegeEscalation(CommandChannelCase):
-    name = "USB-16 - Privilege Escalation via USB Interface"
-    probe_read_only = False
-    state_title = (
-        "Privilege escalation confirmed: unauthenticated state-changing command accepted on the service interface"
-    )
-    state_impact = (
-        "Security boundary crossed: the service interface grants privileged control to any host that can open "
-        "the port, with no authentication."
     )
 
 
