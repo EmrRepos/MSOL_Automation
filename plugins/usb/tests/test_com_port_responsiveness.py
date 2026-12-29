@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QApplication, QPushButton, QStyle, QStyleOptionCom
 
 from core.com_port_manager import COMPortManager
 from core.usb_device_manager import USBDeviceManager, refresh_usb_device, verify_unique_usb_serial
-from core.theme import LIGHT_THEME
+from core.theme import LIGHT_THEME, LOG_COLORS, STATUS_COLORS
 from ui.com_port_panel import COMPortPanel, _PortScanner
 from ui.main_window import MainWindow
 
@@ -386,17 +386,52 @@ class SidebarLayoutTests(unittest.TestCase):
                 window.deleteLater()
                 self.app.processEvents()
 
-    def test_settings_action_is_beside_help_and_opens_dialog(self):
+    def test_stop_is_enabled_only_while_something_can_be_stopped(self):
         with patch("core.test_runner.TestHistoryDB"), patch("core.test_runner.ReportGenerator"):
             window = MainWindow()
             try:
-                actions = window.menuBar().actions()
-                self.assertEqual([action.text() for action in actions], ["Help", "Settings"])
-                with patch("ui.main_window.SettingsDialog") as dialog:
-                    actions[1].trigger()
-                dialog.assert_called_once_with()
-                dialog.return_value.exec.assert_called_once_with()
-                self.assertFalse(hasattr(window.toolbar, "settings_btn"))
+                stop = window.toolbar.stop_btn
+                panel = window.test_panel
+                self.assertEqual([action.text() for action in window.menuBar().actions()], ["Help"])
+                self.assertFalse(stop.isEnabled())
+                panel.runner.running = True
+                panel.activity_changed.emit()
+                self.assertTrue(stop.isEnabled())
+                panel.runner.running = False
+                panel.finish_run("PASS")
+                self.assertFalse(stop.isEnabled())
+                panel.set_selected_device({"port": "COM6", "name": "Fixture"})
+                panel.profile.setCurrentText("Serial Console")
+                with patch("plugins.serial_console.serial.tools.list_ports.comports", return_value=[]):
+                    panel.start_test()
+                self.assertFalse(stop.isEnabled())
+                connection = Mock(is_open=True, in_waiting=0)
+                panel.serial_console.ser = connection
+                panel.serial_console.update_controls()
+                self.assertTrue(stop.isEnabled())
+                stop.click()
+                connection.close.assert_called_once_with()
+                self.assertFalse(stop.isEnabled())
+            finally:
+                window.close()
+                window.deleteLater()
+                self.app.processEvents()
+
+    def test_event_log_colors_levels_and_keeps_text_literal(self):
+        with patch("core.test_runner.TestHistoryDB"), patch("core.test_runner.ReportGenerator"):
+            window = MainWindow()
+            try:
+                logs = window.log_panel.logs
+                messages = ["[FAIL] <b>raw</b>", "[INFO] plain", "[PASS] ok"]
+                for message in messages:
+                    window.log_panel.log(message)
+                self.assertEqual(logs.toPlainText(), "\n".join(messages))
+                block = logs.document().firstBlock()
+                shades = []
+                while block.isValid():
+                    shades.append(block.begin().fragment().charFormat().foreground().color().name().upper())
+                    block = block.next()
+                self.assertEqual(shades, [LOG_COLORS["FAIL"], "#FFFFFF", LOG_COLORS["PASS"]])
             finally:
                 window.close()
                 window.deleteLater()
@@ -415,6 +450,11 @@ class SidebarLayoutTests(unittest.TestCase):
                 scroll = window.sidebar_scroll
                 self.assertGreater(scroll.verticalScrollBar().maximum(), 0)
                 self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)
+                progress = window.test_panel.progress
+                self.assertFalse(scroll.isAncestorOf(progress))
+                self.assertTrue(progress.isVisible())
+                bottom = progress.mapTo(window, QPoint(0, progress.height())).y()
+                self.assertLessEqual(bottom, scroll.mapTo(window, QPoint(0, 0)).y())
                 combo = window.test_panel.profile
                 option = QStyleOptionComboBox()
                 combo.initStyleOption(option)
@@ -446,7 +486,7 @@ class SidebarLayoutTests(unittest.TestCase):
                 description = window.test_panel.suite_description
                 self.assertGreaterEqual(description.height(), description.heightForWidth(description.width()))
                 for widget in (window.test_panel.hardware_checkbox, window.test_panel.suite_description,
-                               window.test_panel.view_results_btn, window.test_panel.progress):
+                               window.test_panel.view_results_btn):
                     with self.subTest(widget=type(widget).__name__):
                         scroll.ensureWidgetVisible(widget, 0, 0)
                         self.app.processEvents()
@@ -472,11 +512,23 @@ class SidebarLayoutTests(unittest.TestCase):
                 self.assertEqual(window.log_panel.logs.palette().color(QPalette.ColorRole.Text).name(), "#ffffff")
                 self.assertIs(window.test_panel.suite_panel, window.results_panel)
                 self.assertFalse(window.toolbar.start_btn.isEnabled())
+                self.assertTrue(window.start_hint.isVisible())
+                self.assertIn("Scan and select a device first", window.start_hint.text())
                 device = {"port": "COM6", "name": "Fixture", "authorized": "Yes"}
                 window.com_port_panel._apply_scan(([device], []), True)
                 self.assertTrue(window.toolbar.start_btn.isEnabled())
-                window.test_panel.profile.setCurrentText("Descriptor Validation")
+                self.assertFalse(window.start_hint.isVisible())
+                window.test_panel.selected_device = {**device, "discovery": "usb"}
+                window.update_actions()
                 self.assertFalse(window.toolbar.start_btn.isEnabled())
+                self.assertIn("needs a COM port", window.start_hint.text())
+                window.test_panel.selected_device = device
+                window.test_panel.runner.running = True
+                window.update_actions()
+                self.assertFalse(window.toolbar.start_btn.isEnabled())
+                self.assertFalse(window.start_hint.isVisible())
+                window.test_panel.runner.running = False
+                window.update_actions()
                 window.test_panel.category.setCurrentText("Security Testing")
                 self.assertTrue(window.toolbar.start_btn.isEnabled())
                 window.test_panel.profile.setCurrentText("USB-02 - USB Driver Exploitation")
@@ -501,6 +553,10 @@ class SidebarLayoutTests(unittest.TestCase):
                     "evidence": "Unavailable", "details": ["No access"],
                 })
                 self.assertEqual(window.results_panel.table.item(0, 1).text(), "BLOCKED")
+                self.assertEqual(
+                    window.results_panel.table.item(0, 1).background().color().name().upper(),
+                    STATUS_COLORS["BLOCKED"],
+                )
                 window.output_tabs.setCurrentWidget(window.log_panel)
                 window.test_panel.update_suite_row({
                     "profile": "Fixture check", "status": "PASS", "duration": 1,

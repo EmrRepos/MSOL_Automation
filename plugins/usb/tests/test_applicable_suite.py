@@ -702,7 +702,7 @@ class SuiteReportTests(unittest.TestCase):
         self.assertIn(f"{SUITE_NAME} Report", text)
         self.assertIn("Device details", text)
         self.assertIn(DEVICE["serial"], text)
-        self.assertIn("driver evidence / details:", text)
+        self.assertIn("Driver evidence", text)
         self.assertIn("No CDC evidence", text)
         self.assertIn("Unverified descriptor &amp; model", text)
         self.assertNotIn("Serial access settings", text)
@@ -720,7 +720,8 @@ class SuiteReportTests(unittest.TestCase):
         self.assertIn("Abbreviations", text)
         self.assertIn("Communications Device Class", text)
         self.assertIn("Vendor Identifier", text)
-        self.assertIn("descriptor snapshot / interfaces / item 1 / Interface class: 2", text)
+        self.assertIn("Interfaces / item 1 / Interface class 2", " ".join(text.split()))
+        self.assertNotIn("Windows Management Instrumentation", text)
         self.assertNotIn("{", text)
         self.assertNotIn("}", text)
         self.assertNotIn("observed_device:", text)
@@ -774,6 +775,54 @@ class SuiteReportTests(unittest.TestCase):
             self.assertTrue(any(min(pixel.red(), pixel.green(), pixel.blue()) > 235
                                 for pixel in text_pixels), status)
         doc.close()
+
+    def test_action_reasons_never_present_a_pass_as_the_cause(self):
+        from core.report_generator import action_reasons
+        self.assertEqual(action_reasons({
+            "status": "BLOCKED",
+            "details": ["Device Name Present", "[PASS] idVendor", "[BLOCKED] No strings", "[BLOCKED] No interfaces"],
+        }), {"Reason 1": "No strings", "Reason 2": "No interfaces"})
+        self.assertEqual(action_reasons({
+            "status": "FAIL", "details": ["VID Present"], "log": ["[PASS] VID", "[FAIL] PID Missing"],
+        }), {"Reason": "PID Missing"})
+        self.assertEqual(action_reasons({
+            "status": "BLOCKED", "details": ["Receive-only observation.", "No bytes received."], "log": [],
+        }), {"Recorded detail 1": "Receive-only observation.", "Recorded detail 2": "No bytes received."})
+        self.assertEqual(action_reasons({"status": "ERROR", "details": []}),
+                         {"Recorded detail": "No detail recorded."})
+        many = action_reasons({"status": "FAIL", "details": [f"[FAIL] item {i}" for i in range(7)]})
+        self.assertEqual(len(many), 6)
+        self.assertIn("2 further", many["More"])
+
+    def test_pdf_leads_with_result_and_numbers_every_page(self):
+        from PySide6.QtPdf import QPdfDocument
+        app = QApplication.instance() or QApplication([])
+        row = self.result["results"][0]
+        # Values longer than a page must continue over rows instead of failing the export.
+        row["details"] = ["[BLOCKED] " + "long evidence " * 1500, "[FAIL] <b>& literal"]
+        row["driver_evidence"] = {"details": "driver text " * 1500}
+        row["log"] = ["log line " * 1500]
+        paths = self.reporter.export_suite(self.result, Mock())
+        self.assertEqual(self.result["report_errors"], [])
+        doc = QPdfDocument()
+        self.assertEqual(doc.load(paths["pdf"]), QPdfDocument.Error.None_)
+        pages = [doc.getAllText(page).text() for page in range(doc.pageCount())]
+        doc.close()
+        self.assertGreater(len(pages), 2)
+        self.assertLess(pages[0].index("Overall result: BLOCKED"), pages[0].index("Summary"))
+        self.assertIn("Action required", pages[0])
+        for number, text in enumerate(pages, 1):
+            self.assertIn(f"Page {number} of {len(pages)}", text)
+            self.assertIn("Run ID test123", text)
+        self.assertIn("<b>& literal", "\n".join(pages))
+
+    def test_pdf_omits_checks_without_log_lines_from_log_appendix(self):
+        from reportlab.platypus import Paragraph
+        self.result["results"][0]["log"] = ["--------"]
+        with patch("core.report_generator.Paragraph", wraps=Paragraph) as paragraph:
+            self.reporter.export_suite(self.result, Mock())
+        text = "\n".join(call.args[0] for call in paragraph.call_args_list)
+        self.assertNotIn("Diagnostic log appendix", text)
 
     def test_summary_table_counts_other_outcomes_and_preserves_revalidation(self):
         from PySide6.QtPdf import QPdfDocument
@@ -1027,14 +1076,14 @@ class SuiteRunnerAndUITests(unittest.TestCase):
         self.assertTrue(panel.profile.isEnabled())
         self.assertTrue(panel.category.isEnabled())
         for name in STANDARD:
-            self.assertGreaterEqual(panel.profile.findText(name), 0)
+            self.assertEqual(panel.profile.findText(name), -1)
         self.assertFalse(hasattr(panel, "stress_checkbox"))
         self.assertEqual(panel.suite_description.text().count("<li>"), 7)
         for name in STANDARD:
             self.assertIn(f"<li>{name}</li>", panel.suite_description.text())
         self.assertNotIn("Seven checks in one run", panel.suite_description.text())
         self.assertNotIn("JSON", panel.suite_description.toolTip())
-        self.assertEqual(panel.profile.count(), 12)
+        self.assertEqual(panel.profile.count(), 5)
         self.assertEqual(panel.suite_panel.windowTitle(), f"{SUITE_NAME} - Live Results")
         panel.profile.setCurrentText("Enumeration Stress Test")
         runner.start.reset_mock()
@@ -1052,16 +1101,12 @@ class SuiteRunnerAndUITests(unittest.TestCase):
             panel = TestPanel()
         self.addCleanup(panel.close)
         panel.set_selected_device(DEVICE)
-        logs = []
-        panel.log_requested.connect(logs.append)
 
-        for name in STANDARD:
-            panel.profile.setCurrentText(name)
-            self.assertFalse(panel.selection_is_runnable())
-            self.assertIn("within Standard USB Validation", panel.selection_description.text())
-            panel.start_test()
-        runner.start.assert_not_called()
-        self.assertTrue(any("not yet runnable separately" in line for line in logs))
+        # Every listed validation can be started; the seven checks run only inside the suite.
+        for index in range(panel.profile.count()):
+            panel.profile.setCurrentIndex(index)
+            self.assertTrue(panel.selection_is_runnable())
+            self.assertEqual(panel.start_blocked_reason(), "")
 
         panel.category.setCurrentText(SECURITY_CATEGORY)
         self.assertEqual(panel.profile.findText(SUITE_NAME), -1)
@@ -1252,6 +1297,53 @@ class SuiteRunnerAndUITests(unittest.TestCase):
             self.assertEqual(panel.table.item(0, 0).text(), "newest.pdf")
             self.assertEqual(panel.table.item(3, 0).text(), "latest.csv")
             self.assertEqual(panel.selected_path().name, "old.pdf")
+
+    def test_report_center_shows_csv_metadata_and_filters_safely(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for stem, status, suite, device in (
+                ("a", "PASS", "Standard USB Validation", "Meter One"),
+                ("b", "BLOCKED", "USB-23", "Meter Two"),
+            ):
+                Path(folder, f"{stem}.pdf").write_text("pdf", encoding="utf-8")
+                Path(folder, f"{stem}.csv").write_text(
+                    f"overall_status,suite,device_name\n{status},{suite},{device}\n", encoding="utf-8")
+            Path(folder, "orphan.pdf").write_text("pdf", encoding="utf-8")
+            Path(folder, "broken.csv").write_bytes(b"\xff\xfe\x00")
+            panel = ReportCenter()
+            self.addCleanup(self.cleanup_report_center, panel)
+            panel.reports_dir = folder
+            panel.load_reports()
+
+            def visible():
+                return {panel.table.item(row, 0).text() for row in range(panel.table.rowCount())
+                        if not panel.table.isRowHidden(row)}
+
+            metadata = {
+                panel.table.item(row, 0).text(): [panel.table.item(row, column).text() for column in (2, 3, 4)]
+                for row in range(panel.table.rowCount())
+            }
+            self.assertEqual(metadata["b.pdf"], ["BLOCKED", "USB-23", "Meter Two"])
+            self.assertEqual(metadata["orphan.pdf"], ["-", "-", "-"])
+            self.assertEqual(metadata["broken.csv"], ["-", "-", "-"])
+            panel.search.setText("meter two")
+            self.assertEqual(visible(), {"b.pdf", "b.csv"})
+            panel.type_filter.setCurrentText("PDF")
+            self.assertEqual(visible(), {"b.pdf"})
+            row = next(row for row in range(panel.table.rowCount()) if not panel.table.isRowHidden(row))
+            panel.table.selectRow(row)
+            self.assertTrue(panel.delete_btn.isEnabled())
+            panel.result_filter.setCurrentText("PASS")
+            self.assertEqual(visible(), set())
+            self.assertIn("No matches", panel.count_label.text())
+            self.assertIsNone(panel.selected_path())
+            self.assertFalse(panel.delete_btn.isEnabled())
+            panel.search.clear()
+            self.assertEqual(visible(), {"a.pdf"})
+            panel.result_filter.setCurrentText("Other")
+            self.assertEqual(visible(), {"orphan.pdf"})
+            with patch("ui.report_center.os.startfile") as open_folder:
+                panel.folder_btn.click()
+            open_folder.assert_called_once_with(folder)
 
     def test_report_center_deletes_only_confirmed_selected_file(self):
         with tempfile.TemporaryDirectory() as folder:

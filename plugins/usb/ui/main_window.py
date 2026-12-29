@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QWidget,
     QVBoxLayout,
+    QHBoxLayout,
     QSplitter,
     QScrollArea,
     QFrame,
@@ -18,6 +19,7 @@ from PySide6.QtWidgets import (
     QTabWidget,
 )
 from PySide6.QtCore import Qt
+from core.theme import STATUS_COLORS
 from ui.header import Header
 from ui.top_toolbar import TopToolbar
 from ui.dashboard_panel import DashboardPanel
@@ -25,7 +27,6 @@ from ui.com_port_panel import COMPortPanel
 from ui.test_panel import TestPanel
 from ui.suite_results_panel import SuiteResultsPanel
 from ui.log_panel import LogPanel
-from ui.settings_dialog import SettingsDialog
 from ui.report_center import ReportCenter
 from ui.packet_analysis_dialog import PacketAnalysisDialog
 
@@ -43,7 +44,6 @@ class MainWindow(QMainWindow):
         )
         help_menu = self.menuBar().addMenu("Help")
         help_menu.addAction("About", self.show_about)
-        self.menuBar().addAction("Settings", self.open_settings)
 
         self.resize(1400, 900)
 
@@ -67,8 +67,11 @@ class MainWindow(QMainWindow):
         self.test_panel.log_requested.connect(self.log_panel.log)
         self.test_panel.activity_changed.connect(self.update_actions)
         self.test_panel.suite_results_requested.connect(self.show_suite_results)
-        self.run_status = QLabel("Ready - select a device and test profile.")
+        self.run_status = QLabel("Ready")
         self.run_status.setWordWrap(True)
+        self.start_hint = QLabel()
+        self.start_hint.setWordWrap(True)
+        self.start_hint.setStyleSheet(f"color: {STATUS_COLORS['BLOCKED']}; font-weight: bold;")
         self.test_panel.phase_updated.connect(self.run_status.setText)
 
         # Left sidebar: COM port selection and test execution.
@@ -101,7 +104,12 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.header)
         layout.addWidget(self.dashboard)
         layout.addWidget(self.toolbar)
-        layout.addWidget(self.run_status)
+        status_row = QHBoxLayout()
+        status_row.addWidget(self.start_hint, 1)
+        status_row.addWidget(self.run_status, 1)
+        self.test_panel.progress.setFixedWidth(360)
+        status_row.addWidget(self.test_panel.progress)
+        layout.addLayout(status_row)
         layout.addWidget(splitter, 1)
 
         self.header.setSizePolicy(
@@ -140,21 +148,17 @@ class MainWindow(QMainWindow):
         self.update_actions()
 
     def update_actions(self):
-        self.toolbar.start_btn.setEnabled(
-            bool(self.test_panel.selected_device)
-            and not self.test_panel.runner.running
-            and not self.test_panel.suite_active
-            and self.test_panel.selection_is_runnable()
-        )
+        reason = self.test_panel.start_blocked_reason()
+        self.toolbar.start_btn.setEnabled(not reason)
+        self.toolbar.start_btn.setToolTip(reason or "Start the selected test")
+        # During a run the status text already explains what is happening.
+        busy = self.test_panel.runner.running or self.test_panel.suite_active
+        self.start_hint.setText(f"Cannot start: {reason}" if reason else "")
+        self.start_hint.setVisible(bool(reason) and not busy)
+        self.toolbar.stop_btn.setEnabled(self.test_panel.can_stop())
 
     def show_suite_results(self):
         self.output_tabs.setCurrentWidget(self.results_panel)
-
-    def open_settings(self):
-
-        dialog = SettingsDialog()
-
-        dialog.exec()
 
     def export_report(self):
 

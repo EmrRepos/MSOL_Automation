@@ -1,7 +1,7 @@
 import serial
 import serial.tools.list_ports
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
     QWidget,
@@ -22,6 +22,8 @@ from core.hardware_helpers import modbus_crc, check_modbus_reply
 
 
 class SerialConsole(QWidget):
+
+    connection_changed = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent, Qt.Window)
@@ -184,6 +186,7 @@ class SerialConsole(QWidget):
             self.modbus_mode, self.check_response, self.response_timeout, self.expected_response,
         ):
             widget.setEnabled(not self.response_pending)
+        self.connection_changed.emit()
 
     def set_response_status(self, message):
         self.response_status.setText(message)

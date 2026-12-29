@@ -124,6 +124,7 @@ class TestPanel(QGroupBox):
         self.selection_description = QLabel()
         self.selection_description.setWordWrap(True)
 
+        # Placed beside the run status by the main window so it is always visible.
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
@@ -163,11 +164,6 @@ class TestPanel(QGroupBox):
         self.view_results_btn.setEnabled(False)
         self.view_results_btn.clicked.connect(self.show_suite_results)
         layout.addWidget(self.view_results_btn)
-        layout.addWidget(QLabel("Progress"))
-        layout.addWidget(self.progress)
-        self.phase_label = QLabel("Ready")
-        self.phase_label.setWordWrap(True)
-        layout.addWidget(self.phase_label)
         layout.addStretch()
 
         self.setLayout(layout)
@@ -178,8 +174,6 @@ class TestPanel(QGroupBox):
         self.profile.clear()
         if self.category.currentText() == VALIDATION_CATEGORY:
             self.profile.addItem(SUITE_NAME, "available")
-            for name in STANDARD:
-                self.profile.addItem(name, "suite-only")
             for name in ("Enumeration Stress Test", "Reconnect Validation",
                          "Stability Validation", "Serial Console"):
                 self.profile.addItem(name, "available")
@@ -208,9 +202,7 @@ class TestPanel(QGroupBox):
 
     def update_selection(self):
         availability = self.profile.currentData()
-        if availability == "suite-only":
-            description = "Available within Standard USB Validation; not yet runnable separately."
-        elif availability == "not-implemented":
+        if availability == "not-implemented":
             description = f"{self.profile.currentText()}\nNot implemented yet. This security case cannot be run."
         elif availability == "evidence-only":
             description = (
@@ -246,6 +238,25 @@ class TestPanel(QGroupBox):
         self.suite_description.setVisible(self.profile.currentText() == SUITE_NAME)
         self.activity_changed.emit()
 
+    def start_blocked_reason(self):
+        """Explain why START TEST is unavailable; empty when a test can start."""
+        if self.runner.running or self.suite_active:
+            return "A test is running or finishing. Wait for it to end."
+        if not self.selected_device:
+            return "Scan and select a device first."
+        if not self.selection_is_runnable():
+            if self.selected_device.get("discovery") == "usb":
+                return "This test needs a COM port. Change the device list to COM ports and scan."
+            return "The selected test case cannot be run."
+        return ""
+
+    def can_stop(self):
+        """True while a run, its reports or a serial console connection is active."""
+        return bool(
+            self.runner.running or self.suite_active
+            or (self.serial_console is not None and self.serial_console.is_connected)
+        )
+
     def start_test(self):
 
         self.log_message("[INFO] START BUTTON PRESSED")
@@ -273,6 +284,7 @@ class TestPanel(QGroupBox):
         if profile == "Serial Console":
             if self.serial_console is None:
                 self.serial_console = SerialConsole(self)
+                self.serial_console.connection_changed.connect(self.activity_changed)
             self.serial_console.select_port(self.selected_device.get("port", ""))
             self.serial_console.show()
             self.serial_console.raise_()
@@ -413,7 +425,6 @@ class TestPanel(QGroupBox):
         self.activity_changed.emit()
 
     def set_phase(self, text):
-        self.phase_label.setText(text)
         self.phase_updated.emit(text)
 
     def update_mode_description(self, hardware):

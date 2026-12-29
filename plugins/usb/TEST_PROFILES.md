@@ -35,8 +35,8 @@ other operating systems, physical power draw or suspend/resume behavior.
 
 This single selector entry groups exactly seven checks: Enumeration Validation,
 Descriptor Validation, Descriptor Robustness Test, Endpoint Validation,
-CDC Validation, HID Validation and Storage Validation. Their individual
-selector entries are informational and cannot be run separately.
+CDC Validation, HID Validation and Storage Validation. They are not
+separate selector entries because they always run together.
 The checks run sequentially and
 produces a live results table plus one combined PDF/CSV report set (no JSON).
 The checks run once. Automated profiles finish 10 seconds after the checks

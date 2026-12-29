@@ -55,7 +55,8 @@ py -3.14 setup_environment.py
 
 These commands use the virtual environment directly; activation and PowerShell
 execution-policy changes are not required. Automated reports are saved in
-`reports/usb` under the current working directory. Source-run history and device
+`reports/usb` under the repository root, regardless of where the application was
+launched from. Source-run history and device
 profiles are stored under this plugin's directory.
 Generated profiles are stored in `plugins\usb\device_profiles` for source runs
 and `%LOCALAPPDATA%\USB_Pentest_Framework\device_profiles` for packaged runs.
@@ -99,10 +100,10 @@ USB_Pentest_Framework/
 |   |-- device_details_panel.py
 |   |-- test_panel.py
 |   |-- suite_results_panel.py
+|   |-- status_item.py              # Outcome colors for table cells
 |   |-- packet_analysis_dialog.py
 |   |-- report_center.py
-|   |-- log_panel.py
-|   `-- settings_dialog.py
+|   `-- log_panel.py
 |-- plugins/
 |   |-- base.py
 |   |-- enumeration_test.py
@@ -122,7 +123,7 @@ USB_Pentest_Framework/
 |   `-- serial_console.py
 |-- device_profiles/                # JSON serial-protocol configuration
 |-- tests/                          # Unit and headless GUI tests
-|-- reports/usb/                    # Default PDF/CSV reports, relative to working directory
+|-- reports/usb/                    # Default PDF/CSV reports, in the repository root
 |-- usb_tests.db                    # Local SQLite test history
 ```
 
@@ -168,8 +169,9 @@ read-only probe does not establish that state-changing commands are accepted. Fo
 experiments, disconnect the automated test and use the Serial Console with
 device-documented commands and framing.
 
-The seven standard validations are listed individually for visibility but run
-only as part of **Standard USB Validation**. USB-08 sends up to 100 malformed
+The seven standard validations run only as part of **Standard USB Validation** and
+are listed below the test case selector. When **START TEST** is unavailable, the
+reason is shown below it. USB-08 sends up to 100 malformed
 standard GET_DESCRIPTOR requests to the selected authorized device after explicit
 confirmation. It can disrupt a device; a compatible USB driver and unique, readable
 USB serial number are required. The report records real responses and stalls, not
@@ -202,7 +204,7 @@ requirements.
 7. Click **VIEW REPORTS** to open Report Center and view saved PDF/CSV reports.
 
 On smaller windows, scroll the left sidebar to reach all test controls.
-Open **Settings** beside **Help** in the menu bar to view settings.
+**STOP TEST** is available only during a run or while the Serial Console is connected.
 The selected port remains selected when another port is detected; if it is
 disconnected, check the newly displayed selection before starting another run.
 The results tab opens automatically when the standard suite starts. **View Results**
@@ -263,12 +265,15 @@ analysis cannot guarantee detection of every vulnerability.
 
 - **PDF:** summaries, outcome meanings, review actions, device details and
   evidence. The suite overview uses green for PASS, red for FAIL, orange for
-  BLOCKED and blue-grey for SKIPPED alongside text labels; detailed evidence and definitions follow.
+  BLOCKED and blue-grey for SKIPPED alongside text labels. The first page leads with the overall
+  result, then the reason and next step for each check that needs action; detailed evidence, logs
+  and definitions follow. Each page shows the run ID and page number.
 - **CSV:** tabular results with labelled evidence for further review.
 - **JSON reports are not generated.** Device-profile JSON remains configuration.
 
-Automated validation saves each PDF/CSV pair in `reports/usb` relative to the
-working directory, using the local date:
+Automated validation saves each PDF/CSV pair in `reports/usb` under the
+repository root (or the application data folder for the packaged executable),
+using the local date:
 
 ```text
 USB_Report_YYYY-MM-DD.pdf
@@ -280,7 +285,9 @@ reports are not replaced. Packet analysis suggests the same naming format but
 allows another destination and confirms replacement of existing PDF/CSV reports.
 Older reports are not moved.
 Report Center lists PDFs first and CSVs second, newest first within each group,
-and refreshes while open. Select a report to open it or permanently delete that
+and refreshes while open. It shows the result, test and device recorded in each
+report's CSV (`-` when that CSV is missing), and can search and filter the list.
+Select a report to open it or permanently delete that
 individual file after confirmation; deleting one format does not delete its pair.
 Reports saved elsewhere can be opened from their chosen location.
 Export errors are explicitly logged.

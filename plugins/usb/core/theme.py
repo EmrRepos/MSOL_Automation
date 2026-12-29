@@ -1,3 +1,24 @@
+# Outcome colors shared by the results table and PDF reports. White text on each
+# meets a 4.5:1 contrast ratio; always show the outcome text as well.
+STATUS_COLORS = {
+    "PASS": "#17643B",
+    "FAIL": "#A02121",
+    "BLOCKED": "#914500",
+    "SKIPPED": "#3E5870",
+    "ERROR": "#7A1F5C",
+    "CANCELLED": "#4F5963",
+}
+# Lighter equivalents for text on the black event log.
+LOG_COLORS = {
+    "PASS": "#6FD49A",
+    "FAIL": "#FF8A8A",
+    "ERROR": "#F29AD6",
+    "WARN": "#FFC45C",
+    "BLOCKED": "#FFC45C",
+    "CANCELLED": "#B8C2CC",
+    "SKIPPED": "#A9C4DE",
+}
+
 LIGHT_THEME = """
 QMainWindow, QDialog {
     background-color: #F4F7FA;
@@ -86,6 +107,7 @@ QPushButton#StartButton:hover { background-color: #125C39; }
 QPushButton#StartButton:disabled { background-color: #E3E9E6; color: #788493; border: 1px solid #DDE3E8; }
 QPushButton#StopButton { background-color: #A83333; color: white; border: 1px solid #A83333; }
 QPushButton#StopButton:hover { background-color: #852727; }
+QPushButton#StopButton:disabled { background-color: #F0F2F4; color: #788493; border: 1px solid #DDE3E8; }
 
 QComboBox, QLineEdit {
     background-color: white;
@@ -117,7 +139,7 @@ QProgressBar {
     text-align: center;
 }
 QProgressBar::chunk {
-    background-color: #1769AA;
+    background-color: #8DBCE3;
     border-radius: 4px;
 }
 QFrame#StatCard {
