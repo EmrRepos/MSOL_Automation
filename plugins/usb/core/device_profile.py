@@ -186,6 +186,56 @@ def find_profile(device, directory=None, logger=None):
     return best
 
 
+GENERIC_MODBUS_PROFILE = "generic_modbus_rtu.json"
+
+
+def _load_named_profile(filename, logger=None):
+    """Load a single named profile from the writable dir first, then the shipped dir."""
+    seen = set()
+    for folder in (writable_profile_dir(), PROFILE_DIR):
+        key = os.path.normcase(os.path.abspath(folder))
+        if key in seen:
+            continue
+        seen.add(key)
+        path = os.path.join(folder, filename)
+        if os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8") as handle:
+                    return json.load(handle)
+            except (OSError, ValueError, TypeError) as ex:
+                if logger:
+                    logger(f"[WARN] Invalid profile {path}: {ex}")
+    return None
+
+
+def fallback_commands(logger=None):
+    """Read-only probes used when a device has no profile commands of its own."""
+    return commands(_load_named_profile(GENERIC_MODBUS_PROFILE, logger))
+
+
+def resolve_commands(profile, logger=None, allow_fallback=False):
+    """Return the profile's own commands, or the generic read-only fallback probes.
+
+    The fallback is used only when ``allow_fallback`` is true, so by default
+    nothing is sent to a device that has no profile of its own. The fallback
+    contains only read-only commands, so it never introduces a state-changing
+    write: writing to a device still requires a device-specific profile and the
+    active-write opt-in.
+    """
+    own = commands(profile)
+    if own:
+        return own
+    if not allow_fallback:
+        return []
+    fallback = fallback_commands(logger)
+    if fallback and logger:
+        logger(
+            "[INFO] No device-specific commands defined; using generic Modbus RTU "
+            "read-only fallback probes (safe, read-only; opt-in enabled)."
+        )
+    return fallback
+
+
 def serial_settings(profile):
     """Merge a profile's serial settings over the defaults."""
     settings = dict(DEFAULT_SERIAL)

@@ -39,6 +39,8 @@ def classify_write_result(command, sent_ok, result):
 
 
 class CDCSecurityReview(TestPlugin):
+
+    _probe_logger = None
     """
     Active serial-exposure review.
 
@@ -123,7 +125,7 @@ class CDCSecurityReview(TestPlugin):
         self._active_probe(device, port, report, logger)
         return report.result()
 
-    def _classify_commands(self, profile):
+    def _classify_commands(self, profile, allow_fallback=False):
         """
         Split profile commands into read-only and state-changing lists.
 
@@ -134,7 +136,7 @@ class CDCSecurityReview(TestPlugin):
         """
         read_only = []
         state_changing = []
-        for command in _profiles.commands(profile):
+        for command in _profiles.resolve_commands(profile, self._probe_logger, allow_fallback):
             if command.get("state_changing") or command.get("write") \
                     or command.get("read_only") is False:
                 state_changing.append(command)
@@ -162,6 +164,8 @@ class CDCSecurityReview(TestPlugin):
 
     def _active_probe(self, device, port, report, logger):
 
+        self._probe_logger = logger
+        self._generic_opt_in = bool(device.get("generic_probe_opt_in"))
         profile = _profiles.find_profile(device, logger=logger)
         settings = _profiles.serial_settings(profile)
 
@@ -185,7 +189,7 @@ class CDCSecurityReview(TestPlugin):
             ))
             return
 
-        read_only, state_changing = self._classify_commands(profile)
+        read_only, state_changing = self._classify_commands(profile, self._generic_opt_in)
 
         if not read_only and not state_changing:
             report.add(Finding(
@@ -219,6 +223,7 @@ class CDCSecurityReview(TestPlugin):
             return
 
         failures = []
+        pending_exception = None
 
         for command in commands:
             label = command.get("name", "probe")
@@ -250,18 +255,12 @@ class CDCSecurityReview(TestPlugin):
                     logger(f"[WARN] Read-only probe '{label}': {description}")
                     continue
                 if outcome == "exception":
-                    report.add(Finding(
-                        title=f"Service port returned a Modbus exception: {description}",
-                        severity=INFO,
-                        status=INCONCLUSIVE,
-                        evidence=evidence,
-                        impact=(
-                            "A matching, CRC-valid exception response was "
-                            "received; no successful identification response "
-                            "was returned. This does not establish a vulnerability."
-                        ),
-                    ))
-                    return
+                    # Remember the first exception, but keep probing: another
+                    # read-only probe may still return data (attack surface).
+                    if pending_exception is None:
+                        pending_exception = (description, evidence)
+                    logger(f"[INFO] Read-only probe '{label}': Modbus exception {description}")
+                    continue
 
                 report.add(Finding(
                     title="Service port returned a valid Modbus identification "
@@ -294,6 +293,21 @@ class CDCSecurityReview(TestPlugin):
                 ))
             return
 
+        if pending_exception is not None:
+            description, evidence = pending_exception
+            report.add(Finding(
+                title=f"Service port returned a Modbus exception: {description}",
+                severity=INFO,
+                status=INCONCLUSIVE,
+                evidence=evidence,
+                impact=(
+                    "A matching, CRC-valid exception response was "
+                    "received; no successful identification response "
+                    "was returned. This does not establish a vulnerability."
+                ),
+            ))
+            return
+
         if failures:
             report.add(Finding(
                 title="Read-only probe result could not be verified",
@@ -309,6 +323,7 @@ class CDCSecurityReview(TestPlugin):
     @staticmethod
     def _classify_modbus_response(result):
         """Interpret the configured Modbus RTU Report Slave ID probe."""
+        read_functions = {0x03, 0x04, 0x11}
         try:
             request = bytes.fromhex(result.get("request", ""))
             response = bytes.fromhex(result.get("response", ""))
@@ -316,22 +331,25 @@ class CDCSecurityReview(TestPlugin):
             return "invalid", "Invalid request or response bytes"
         if result.get("crc_ok") is not True:
             return "invalid", "Response CRC was not verified"
-        if len(request) != 4 or request[1] != 0x11:
+        if len(request) < 4 or request[1] not in read_functions:
             return "invalid", "Unsupported Modbus probe"
-        if len(response) < 5 or response[0] != request[0]:
+        function = request[1]
+        if len(response) < 3 or response[0] != request[0]:
             return "invalid", "Invalid response length or device address"
-        if response[1] == (request[1] | 0x80):
+        if response[1] == (function | 0x80):
             if len(response) != 5:
                 return "invalid", "Invalid Modbus exception length"
             code = response[2]
             if code == 0x01:
                 return "exception", "0x01 Illegal Function; the requested function was rejected"
             return "exception", f"code 0x{code:02X}"
-        if response[1] != request[1]:
+        if response[1] != function:
             return "invalid", "Response function does not match the probe"
         if response[2] < 2 or len(response) != response[2] + 5:
-            return "invalid", "Invalid Report Slave ID byte count"
-        return "identification", "Valid identification response"
+            return "invalid", "Invalid Modbus read byte count"
+        if function == 0x11:
+            return "identification", "Valid identification response"
+        return "identification", f"Valid data response (function 0x{function:02X})"
 
     def _probe_state_changing(
         self, device, commands, port, settings, report, logger

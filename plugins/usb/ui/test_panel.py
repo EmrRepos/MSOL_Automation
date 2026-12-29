@@ -135,6 +135,12 @@ class TestPanel(QGroupBox):
         self.hardware_checkbox.setToolTip("Enable real device interactions (pyusb/pyserial required)")
         self.mode_description = QLabel()
         self.mode_description.setWordWrap(True)
+        self.generic_probe_checkbox = QCheckBox("Generic Modbus probe")
+        self.generic_probe_checkbox.setToolTip(
+            "When a device has no profile of its own, send read-only Modbus RTU probes "
+            "(Read Registers / Report Slave ID) so the serial security reviews still have "
+            "something to send. Off by default; never sends a write."
+        )
         self.hardware_checkbox.toggled.connect(self.update_mode_description)
         self.update_mode_description(False)
         self.suite_description = QLabel(
@@ -159,6 +165,7 @@ class TestPanel(QGroupBox):
         layout.addWidget(self.selection_description)
         layout.addWidget(self.hardware_checkbox)
         layout.addWidget(self.mode_description)
+        layout.addWidget(self.generic_probe_checkbox)
         layout.addWidget(self.suite_description)
         self.view_results_btn = QPushButton("View Results")
         self.view_results_btn.setEnabled(False)
@@ -364,6 +371,7 @@ class TestPanel(QGroupBox):
             self.category.setEnabled(False)
             self.profile.setEnabled(False)
             self.hardware_checkbox.setEnabled(False)
+            self.generic_probe_checkbox.setEnabled(False)
 
         if self.dashboard is not None:
              self.dashboard.increment_test_runs()
@@ -381,7 +389,8 @@ class TestPanel(QGroupBox):
             }
         self.runner.start(
             profile,
-            self.selected_device,
+            dict(self.selected_device,
+                 generic_probe_opt_in=self.generic_probe_checkbox.isChecked()),
             self.log_message,
             self.update_progress,
             use_hardware=self.hardware_checkbox.isChecked(),
@@ -414,6 +423,7 @@ class TestPanel(QGroupBox):
         self.category.setEnabled(True)
         self.profile.setEnabled(True)
         self.hardware_checkbox.setEnabled(True)
+        self.generic_probe_checkbox.setEnabled(True)
         self.suite_active = False
         self.update_serial_lock()
         self.activity_changed.emit()

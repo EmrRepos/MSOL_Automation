@@ -37,6 +37,20 @@ This single selector entry groups exactly seven checks: Enumeration Validation,
 Descriptor Validation, Descriptor Robustness Test, Endpoint Validation,
 CDC Validation, HID Validation and Storage Validation. They are not
 separate selector entries because they always run together.
+
+### Generic Modbus RTU fallback
+
+When a device has no profile commands of its own and the **Generic Modbus probe**
+option is enabled, the serial security reviews (USB-11/15/17/18/19/20) fall back to
+`generic_modbus_rtu.json`: read-only Modbus probes (Read Holding/Input Registers and
+Report Slave ID) at the common address 1 and the Micro Motion service address 111.
+A new Modbus RTU device therefore needs no per-device profile to get a read-only
+attack-surface result. The fallback is **off by default** (device flag
+`generic_probe_opt_in`, exposed as the "Generic Modbus probe" checkbox): with it off,
+nothing is sent to an unprofiled device. The fallback never sends a write;
+state-changing tests still require a device-specific profile and the active-write
+opt-in.
+
 The checks run sequentially and
 produces a live results table plus one combined PDF/CSV report set (no JSON).
 The checks run once. Automated profiles finish 10 seconds after the checks

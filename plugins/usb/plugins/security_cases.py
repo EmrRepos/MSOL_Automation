@@ -43,11 +43,11 @@ from core.findings import (
 )
 
 
-def _classify_commands(profile):
+def _classify_commands(profile, logger=None, allow_fallback=False):
     """Split profile commands into read-only and state-changing lists."""
     read_only = []
     state_changing = []
-    for command in _profiles.commands(profile):
+    for command in _profiles.resolve_commands(profile, logger, allow_fallback):
         if command.get("state_changing") or command.get("write") \
                 or command.get("read_only") is False:
             state_changing.append(command)
@@ -177,7 +177,8 @@ class CommandChannelCase(TestPlugin):
             ))
             return
 
-        read_only, state_changing = _classify_commands(profile)
+        read_only, state_changing = _classify_commands(
+            profile, logger, bool(device.get("generic_probe_opt_in")))
         selected_ro = self.read_only_commands(read_only) if self.probe_read_only else []
         selected_sc = self.state_changing_commands(state_changing) if self.probe_state_changing else []
 
@@ -208,6 +209,7 @@ class CommandChannelCase(TestPlugin):
             return
 
         failures = []
+        pending_exception = None
         for command in commands:
             label = command.get("name", "probe")
             logger(f"[INFO] {self.name}: sending read-only '{label}'")
@@ -236,17 +238,12 @@ class CommandChannelCase(TestPlugin):
                     logger(f"[WARN] Read-only probe '{label}': {description}")
                     continue
                 if outcome == "exception":
-                    report.add(Finding(
-                        title=f"Service port responded with a Modbus exception: {description}",
-                        severity=INFO,
-                        status=INCONCLUSIVE,
-                        evidence=evidence,
-                        impact=(
-                            "A matching, CRC-valid exception response was received; no successful data "
-                            "read was returned. This does not establish a vulnerability."
-                        ),
-                    ))
-                    return
+                    # Remember the first exception, but keep probing: another
+                    # read-only probe may still return data (attack surface).
+                    if pending_exception is None:
+                        pending_exception = (description, evidence)
+                    logger(f"[INFO] {self.name}: '{label}' Modbus exception {description}")
+                    continue
                 self._add_surface(report, evidence)
                 return
 
@@ -258,6 +255,20 @@ class CommandChannelCase(TestPlugin):
                 impact=(
                     "The response was not interpreted as a specific protocol reply; command acceptance "
                     "for this case is not verified."
+                ),
+            ))
+            return
+
+        if pending_exception is not None:
+            description, evidence = pending_exception
+            report.add(Finding(
+                title=f"Service port responded with a Modbus exception: {description}",
+                severity=INFO,
+                status=INCONCLUSIVE,
+                evidence=evidence,
+                impact=(
+                    "A matching, CRC-valid exception response was received; no successful data "
+                    "read was returned. This does not establish a vulnerability."
                 ),
             ))
             return

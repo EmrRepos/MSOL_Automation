@@ -555,3 +555,43 @@ class CrashSafetyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ModbusClassifierTests(unittest.TestCase):
+    """The shared Modbus classifier accepts register reads, not only Report Slave ID."""
+
+    @staticmethod
+    def frame(hex_data):
+        body = bytes.fromhex(hex_data)
+        return (body + modbus_crc(body).to_bytes(2, "little")).hex(" ")
+
+    def classify(self, request_hex, response_frame_hex):
+        request = self.frame(request_hex)
+        return CDCSecurityReview._classify_modbus_response(
+            {"request": request, "response": response_frame_hex, "crc_ok": True}
+        )
+
+    def test_read_holding_registers_data_is_identification(self):
+        # addr 1, func 0x03, byte count 2, two data bytes
+        outcome, _ = self.classify("01 03 00 00 00 01", self.frame("01 03 02 12 34"))
+        self.assertEqual(outcome, "identification")
+
+    def test_read_input_registers_data_is_identification(self):
+        outcome, description = self.classify("01 04 00 00 00 01", self.frame("01 04 02 ab cd"))
+        self.assertEqual(outcome, "identification")
+        self.assertIn("0x04", description)
+
+    def test_register_read_exception_is_reported(self):
+        outcome, description = self.classify("01 03 00 00 00 01", self.frame("01 83 02"))
+        self.assertEqual(outcome, "exception")
+        self.assertIn("0x02", description)
+
+    def test_report_slave_id_still_classifies(self):
+        outcome, description = self.classify("6f 11", self.frame("6f 11 02 42 ff"))
+        self.assertEqual(outcome, "identification")
+        self.assertIn("identification", description.lower())
+
+    def test_unknown_function_is_unsupported(self):
+        outcome, description = self.classify("01 06 00 00 00 01", self.frame("01 06 00 00 00 01"))
+        self.assertEqual(outcome, "invalid")
+        self.assertIn("Unsupported", description)

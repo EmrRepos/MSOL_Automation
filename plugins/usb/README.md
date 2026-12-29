@@ -121,7 +121,7 @@ USB_Pentest_Framework/
 |   |-- stability_test.py
 |   |-- serial_comm_test.py
 |   `-- serial_console.py
-|-- device_profiles/                # JSON serial-protocol configuration
+|-- device_profiles/                # JSON serial-protocol configuration (incl. generic Modbus fallback)
 |-- tests/                          # Unit and headless GUI tests
 |-- reports/usb/                    # Default PDF/CSV reports, in the repository root
 |-- usb_tests.db                    # Local SQLite test history
