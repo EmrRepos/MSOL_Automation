@@ -38,11 +38,12 @@ $spec = Join-Path $output "_spec"
 $usb = Join-Path $root "plugins\usb"
 $ethernet = Join-Path $root "plugins\ethernetip"
 $profiles = Join-Path $usb "device_profiles"
+$icons = Join-Path $root "release_tools\icons"
 
 $previousBytecodeSetting = $env:PYTHONDONTWRITEBYTECODE
 try {
     $env:PYTHONDONTWRITEBYTECODE = "1"
-    & $python -B -m PyInstaller --onefile --windowed --name USB `
+    & $python -B -m PyInstaller --onefile --windowed --name USB --icon (Join-Path $icons "USB.ico") `
         --paths $usb --paths $root --exclude-module PyQt5 --collect-all libusb_package `
         --add-data "${profiles}:device_profiles" `
         --distpath $output --workpath $work --specpath $spec `
@@ -51,7 +52,7 @@ try {
         throw "USB build failed. Inspect the output above; do not distribute this build."
     }
 
-    & $python -B -m PyInstaller --onefile --windowed --name Ethernetip `
+    & $python -B -m PyInstaller --onefile --windowed --name Ethernetip --icon (Join-Path $icons "Ethernetip.ico") `
         --paths $ethernet --paths $root --distpath $output --workpath $work --specpath $spec `
         (Join-Path $ethernet "main.py")
     if ($LASTEXITCODE -ne 0) {

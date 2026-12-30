@@ -26,11 +26,12 @@ def main(output):
     usb_root = ROOT / "plugins" / "usb"
     plugin_files = tuple((usb_root / "plugins").glob("*.py"))
     profile_files = tuple((usb_root / "device_profiles").glob("*.json"))
-    if not plugin_files or not profile_files:
-        raise ValueError("USB plugin modules or device profiles were not found.")
+    core_files = tuple((usb_root / "core").glob("*.py"))
+    if not plugin_files or not profile_files or not core_files:
+        raise ValueError("USB plugin modules, core modules or device profiles were not found.")
     usb_modules = {"plugins", "framework.release_info"} | {
         f"plugins.{path.stem}" for path in plugin_files if path.stem != "__init__"
-    }
+    } | {f"core.{path.stem}" for path in core_files if path.stem != "__init__"}
     usb_files = {f"device_profiles/{path.name}" for path in profile_files}
     usb_files.update({"libusb_package/libusb-1.0.dll", "PySide6/QtWidgets.pyd"})
     check_bundle(output / "USB.exe", usb_modules, usb_files)

@@ -1,6 +1,6 @@
 """Release information embedded in the desktop applications."""
 
-RELEASE_VERSION = "1.3"
+RELEASE_VERSION = "1.4"
 PROJECT_AUTHOR = "Kishor Rankhamb"
 
 
