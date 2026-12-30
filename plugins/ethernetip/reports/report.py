@@ -79,6 +79,18 @@ class ReportGenerator:
                         'next_action': 'Compare the captured bytes with applicable vendor/ODVA specifications; '
                                        'repeat only on approved isolated hardware and document operational impact.',
                     })
+                elif result['status'] == 'device_unresponsive':
+                    check = next(item for item in live_run['device_checks'] if item['after_case'] == result['id'])
+                    candidates.append({
+                        'test_id': result['id'], 'title': result['title'],
+                        'classification': 'Device stopped responding after a fuzz request; possible availability '
+                                          'impact, not a confirmed vulnerability.',
+                        'expected': 'The device rejects or ignores the request and still answers ListIdentity.',
+                        'actual': result['detail'],
+                        'exchange_indices': result['exchange_indices'] + check['exchange_indices'],
+                        'next_action': 'Inspect the device and network path now: a crash, reboot, filtering or link loss '
+                                       'can look the same. Check device logs, recover it, and reproduce only on isolated hardware.',
+                    })
             candidates.extend({'classification': 'Identity consistency observation requiring developer review',
                                **item} for item in live_run['consistency_observations'])
         return {
@@ -102,7 +114,9 @@ class ReportGenerator:
             'security_policy': evaluate_policy(target, mode, live_run, profile),
             'cip_security': evaluate_cip_security(target, cip_security),
             'reproduction': {
-                'prerequisites': 'Same approved target, network vantage point, device build/configuration and maintenance conditions.',
+                'prerequisites': 'Same approved target, network vantage point, device build/configuration and maintenance conditions.' +
+                                 (' Supply the same policy file with --profile.' if profile else '') +
+                                 (' Supply the same evidence file with --cip-security-evidence.' if cip_security else ''),
                 'cli_arguments': (['python', 'main.py', 'write-test' if writes else 'selected' if mixed else 'fuzz' if fuzz else 'test', target, '--authorized',
                                    '--operator', operator.strip(), '--timeout',
                                    str(live_run['limits']['request_timeout_seconds'])] +

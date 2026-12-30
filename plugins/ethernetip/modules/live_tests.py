@@ -119,7 +119,10 @@ class LiveTestRunner:
             identifier.startswith('CIP-') or identifier in ('ENIP-04', 'ENIP-05') for identifier in selected_set)
         planned_cases = selected_set | {'ENIP-04', 'ENIP-05'} if needs_session else selected_set
         started = time.monotonic()
-        deadline = started + 30.0
+        # Every wait is bounded, so a slow but working device can finish and still be cleaned up.
+        request_count = len(planned_cases - {'ENIP-05', 'ENIP-06'})
+        budget = max(30.0, 1.0 + self.timeout + request_count * (self.timeout + 0.25))
+        deadline = started + budget
         connection = EIPConnection(target, self.timeout)
         results = {identifier: {'id': identifier, 'title': title, 'status': 'not_run',
                                 'detail': 'Not reached.', 'exchange_indices': []}
@@ -133,11 +136,11 @@ class LiveTestRunner:
                'selected_case': selected[0] if selected and len(selected) == 1 else None,
                'selected_cases': list(selected) if selected is not None else None,
                'supporting_cases': sorted(planned_cases - selected_set),
-               'outcome': 'completed', 'stop_reason': None,
+               'outcome': 'completed', 'stop_reason': None, 'unexpected_replies': [],
                'limits': {'max_requests': 13 if 'ENIP-06' in selected_set else 12,
                           'max_sessions': 1, 'max_payload_bytes': 16384,
                           'request_timeout_seconds': self.timeout,
-                          'minimum_request_interval_seconds': 0.25, 'work_budget_seconds': 30,
+                          'minimum_request_interval_seconds': 0.25, 'work_budget_seconds': budget,
                           'cleanup_send_budget_seconds': self.timeout, 'automatic_retries': 0}}
         last_request = None
 
@@ -147,14 +150,10 @@ class LiveTestRunner:
                 raise RunStopped('Cancelled by operator; no further test requests sent.')
             now = time.monotonic()
             delay = 0 if last_request is None else max(0.0, 0.25 - (now - last_request))
-            if now + delay >= deadline:
-                raise RunStopped('30-second work budget reached.')
             if delay and cancel.wait(delay):
                 raise RunStopped('Cancelled by operator; no further test requests sent.')
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise RunStopped('30-second work budget reached.')
-            connection.timeout = min(self.timeout, remaining)
+            if time.monotonic() + self.timeout > deadline:
+                raise RunStopped(f'{budget:g}-second work budget reached.')
             last_request = time.monotonic()
 
         def execute(identifier, operation):
@@ -170,13 +169,15 @@ class LiveTestRunner:
             except EncapsulationStatus as exc:
                 result.update(status='unsupported' if exc.status == 1 else 'inconclusive', detail=str(exc))
                 if exc.status != 1:
-                    raise
+                    run['unexpected_replies'].append(identifier)
             except OSError as exc:
                 result.update(status='inconclusive', detail=str(exc))
                 raise
             except ValueError as exc:
                 result.update(status='protocol_anomaly', detail=str(exc))
-                raise
+                run['unexpected_replies'].append(identifier)
+                if connection.broken:
+                    raise
             finally:
                 result['exchange_indices'] = list(range(index, len(connection.exchanges)))
                 if progress:
@@ -238,7 +239,6 @@ class LiveTestRunner:
                         try:
                             if last_request is not None:
                                 threading.Event().wait(max(0.0, 0.25 - (time.monotonic() - last_request)))
-                            connection.timeout = self.timeout
                             session.close()
                             result.update(status='observed', detail='UnregisterSession sent; no reply is specified. '
                                           'Local socket closure does not prove remote session deletion.')
@@ -285,14 +285,17 @@ class LiveTestRunner:
             results[identifier]['status'] == 'not_run' for identifier in selected_set
         ):
             run['outcome'] = 'incomplete'
-            run['stop_reason'] = 'Selected test was not run; a required session was unavailable.'
+            run['stop_reason'] = ('Selected test was not run; a required session was unavailable. '
+                                  f"{results['ENIP-04']['detail']}")
         for result in results.values():
             if result['status'] == 'not_run':
                 result['detail'] = ('Not selected for this run.' if planned_cases and result['id'] not in planned_cases else
                                     run['stop_reason'] or 'Dependency unavailable or no session was established.')
             if progress:
                 progress(f"{result['id']}: {result['status']} - {result['detail']}")
-        if len(identities) == 1:
+        # TCP and UDP replies may differ only in dynamic fields; compare whenever the stable metadata agrees.
+        compared = [name for name in attribute_values if name != 'status']
+        if len({tuple(getattr(identity, name) for name in compared) for identity in identities}) == 1:
             identity_values = asdict(identities[0])
             for name, value in attribute_values.items():
                 if name == 'status':
@@ -312,6 +315,7 @@ class LiveTestRunner:
     def _run_udp_only(self, target: str, operator: str, cancel: threading.Event,
                       progress: Callable[[str], None] | None) -> dict:
         started = time.monotonic()
+        started_at = datetime.now(timezone.utc).isoformat()
         result = {identifier: {'id': identifier, 'title': title, 'status': 'not_run',
                                'detail': 'Not selected for this run.', 'exchange_indices': []}
                   for identifier, title in LIVE_CASES}
@@ -348,9 +352,9 @@ class LiveTestRunner:
             identity_detail = None
         run = {
             'suite': 'bounded-identity-baseline-v1', 'target': target, 'operator': operator.strip(),
-            'authorization_attested': True, 'started_at_utc': datetime.now(timezone.utc).isoformat(),
+            'authorization_attested': True, 'started_at_utc': started_at,
             'selected_case': 'ENIP-06', 'selected_cases': ['ENIP-06'], 'supporting_cases': [],
-            'outcome': outcome, 'stop_reason': stop_reason,
+            'outcome': outcome, 'stop_reason': stop_reason, 'unexpected_replies': [],
             'limits': {'max_requests': 1, 'max_sessions': 0, 'max_payload_bytes': 16384,
                        'request_timeout_seconds': self.timeout, 'minimum_request_interval_seconds': 0,
                        'work_budget_seconds': self.timeout, 'automatic_retries': 0},
@@ -403,6 +407,10 @@ class SelectedTestRunner:
         if outcome == 'completed' and cleanup['status'] == 'inconclusive':
             outcome = 'incomplete'
             stop_reason = 'Baseline session cleanup failed; fuzz tests were not started.'
+        elif outcome == 'completed' and baseline['unexpected_replies']:
+            outcome = 'incomplete'
+            stop_reason = (f"Unexpected baseline replies ({', '.join(baseline['unexpected_replies'])}); fuzz tests were "
+                           'not started. Review them, then run the fuzz cases separately if still approved.')
         fuzz_run = None
         if outcome == 'completed':
             if progress:
@@ -416,10 +424,13 @@ class SelectedTestRunner:
                 outcome = fuzz_run['outcome']
                 stop_reason = fuzz_run['stop_reason']
         offset = len(baseline['exchanges'])
+        device_checks = []
         if fuzz_run:
             fuzz_results = [{**result, 'exchange_indices': [index + offset for index in result['exchange_indices']]}
                             for result in fuzz_run['test_results']]
             exchanges = baseline['exchanges'] + fuzz_run['exchanges']
+            device_checks = [{**check, 'exchange_indices': [index + offset for index in check['exchange_indices']]}
+                             for check in fuzz_run['device_checks']]
         else:
             fuzz_results = [{'id': identifier, 'title': title, 'status': 'not_run',
                              'detail': ('Fuzz phase not started: ' + (stop_reason or 'baseline incomplete')
@@ -435,8 +446,8 @@ class SelectedTestRunner:
             'started_at_utc': baseline['started_at_utc'],
             'completed_at_utc': datetime.now(timezone.utc).isoformat(),
             'elapsed_ms': round((time.monotonic() - started) * 1000, 3),
-            'outcome': outcome, 'stop_reason': stop_reason,
-            'limits': {'max_requests': 42, 'max_sessions': 2, 'request_timeout_seconds': self.timeout,
+            'outcome': outcome, 'stop_reason': stop_reason, 'device_checks': device_checks, 'unexpected_replies': baseline['unexpected_replies'],
+            'limits': {'max_requests': baseline['limits']['max_requests'] + 30, 'max_sessions': 2, 'request_timeout_seconds': self.timeout,
                        'baseline': baseline['limits'], 'fuzz': fuzz_run['limits'] if fuzz_run else None},
             'identities': baseline['identities'], 'attribute_values': baseline['attribute_values'],
             'test_results': baseline['test_results'] + fuzz_results,

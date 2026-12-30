@@ -82,10 +82,11 @@ SURFACES = (
                   'No routed object enumeration or pivoting is performed.',
                   'Enforce explicit conduit allowlists at bridges and industrial firewalls.'),
     AttackSurface('EIP-10', 'Parser robustness', 'Encapsulation / CPF / CIP lengths and paths', 'High',
-                  'Lab-only planning',
+                  'Bounded lab-only fuzz cases / manual review',
                   'Malformed service data can trigger device-specific parser defects.',
                   'Review vendor advisories and existing robustness evidence. Any fuzzing requires '
-                  'isolated hardware, backups, monitoring and a stop plan; no fuzzing is implemented.',
+                  'isolated hardware, backups, monitoring and a stop plan. Only the fixed, separately authorized '
+                  'FUZ-01 to FUZ-08 cases are implemented; they are not exhaustive.',
                   'Apply vendor updates and restrict protocol exposure.'),
     AttackSurface('EIP-11', 'Firmware and advisories', 'Device lifecycle', 'High', 'Manual advisory matching',
                   'An affected product and firmware build may have published vulnerabilities.',
