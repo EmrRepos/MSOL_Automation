@@ -1,0 +1,49 @@
+{
+  "name": "Generic Modbus RTU (fallback probes)",
+  "description": "Read-only Modbus RTU probes, sent only when the Generic Modbus probe option is enabled. Every probe is read-only (Read Holding Registers, Read Input Registers and Report Slave ID) at the common default address 1 and the Micro Motion service address 111 (0x6F). This profile never sends a write; state-changing tests still require a device-specific profile and active-write opt-in.",
+  "fallback_protocol": "modbus_rtu",
+  "serial": {
+    "baudrate": 115200,
+    "timeout": 1,
+    "read_size": 256,
+    "settle": 0.1
+  },
+  "commands": [
+    {
+      "name": "Read Holding Registers @addr 1 (register 0)",
+      "protocol": "modbus_rtu",
+      "payload": "hex:01 03 00 00 00 01",
+      "append_crc": true,
+      "verify_crc": true,
+      "read_only": true,
+      "required": false
+    },
+    {
+      "name": "Read Input Registers @addr 1 (register 0)",
+      "protocol": "modbus_rtu",
+      "payload": "hex:01 04 00 00 00 01",
+      "append_crc": true,
+      "verify_crc": true,
+      "read_only": true,
+      "required": false
+    },
+    {
+      "name": "Read Holding Registers @addr 111 (Micro Motion service, register 0)",
+      "protocol": "modbus_rtu",
+      "payload": "hex:6f 03 00 00 00 01",
+      "append_crc": true,
+      "verify_crc": true,
+      "read_only": true,
+      "required": false
+    },
+    {
+      "name": "Report Slave ID @addr 111 (Micro Motion service)",
+      "protocol": "modbus_rtu",
+      "payload": "hex:6f 11",
+      "append_crc": true,
+      "verify_crc": true,
+      "read_only": true,
+      "required": false
+    }
+  ]
+}

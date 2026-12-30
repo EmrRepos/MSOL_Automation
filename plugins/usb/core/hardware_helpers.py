@@ -300,6 +300,49 @@ def get_usb_backend():
     return usb.backend.libusb1.get_backend()
 
 
+def _apply_windows_tree(tree, desc, logger):
+    """Fill ``desc`` with interface/endpoint/string data from a hub-IOCTL tree."""
+    filled = []
+    if tree.get("config") and tree.get("interfaces") and not desc.get("interfaces_available"):
+        desc["config"] = tree["config"]
+        desc["interfaces"] = tree["interfaces"]
+        desc["interfaces_available"] = True
+        desc["interfaces_error"] = None
+        if desc.get("speed") is None and tree.get("speed") is not None:
+            desc["speed"] = tree["speed"]
+        filled.append(f"{len(tree['interfaces'])} interface(s)")
+    strings = tree.get("strings") or {}
+    if strings and not desc.get("strings_available"):
+        desc.setdefault("strings", {}).update(strings)
+        desc["strings_available"] = True
+        filled.append(f"{len(strings)} string(s)")
+    if filled:
+        logger(
+            "[INFO] Recovered descriptors via Windows USB hub driver "
+            f"(read-only, device stayed bound): {', '.join(filled)}."
+        )
+    return bool(filled)
+
+
+def _merge_windows_descriptors(vid, pid, desc, logger):
+    """Best-effort hub-IOCTL fallback for descriptors libusb could not read."""
+    try:
+        from core import win_usb_descriptors
+    except Exception as ex:
+        logger(f"[WARN] Windows descriptor fallback unavailable: {ex}")
+        return False
+    if not win_usb_descriptors.is_supported():
+        return False
+    tree = win_usb_descriptors.read_descriptor_tree(vid, pid)
+    if not tree:
+        logger(
+            "[WARN] Windows USB hub driver returned no descriptors for "
+            f"{vid}:{pid}; interface-level checks remain unavailable."
+        )
+        return False
+    return _apply_windows_tree(tree, desc, logger)
+
+
 def read_descriptors(vid, pid, logger, require_unique=False):
     try:
         import usb.core
@@ -436,6 +479,14 @@ def read_descriptors(vid, pid, logger, require_unique=False):
                 f"({type(ex).__name__}); device is bound to a native class "
                 "driver. Interface-level checks will be skipped."
             )
+
+        # Windows binds CDC/serial devices to a native class driver (usbser),
+        # which blocks the libusb control transfers above, so interface,
+        # endpoint and string descriptors come back empty. Fall back to the USB
+        # hub driver, which returns the cached descriptor tree without touching
+        # the device or its COM port (the USBView technique).
+        if not desc["interfaces_available"] or not desc["strings_available"]:
+            _merge_windows_descriptors(vid, pid, desc, logger)
 
         logger(f"[INFO] Read descriptors for {vid}:{pid}")
         return True, desc

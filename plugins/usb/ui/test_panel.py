@@ -11,8 +11,23 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Signal, Qt
 from core.test_runner import TestRunner
 from plugins.serial_console import SerialConsole
-from plugins.security_descriptor_evidence import DFUEntryEvidence
+from plugins.security_descriptor_evidence import (
+    DFUEntryEvidence,
+    DriverExploitationEvidence,
+    FirmwareUpdateEvidence,
+    DeviceImpersonationEvidence,
+    FirmwareDowngradeEvidence,
+)
 from plugins.usb_protocol_fuzzing import USBProtocolFuzzing
+from plugins.malformed_descriptor_injection import MalformedDescriptorInjection
+from plugins.security_cases import (
+    UnauthorizedDeviceAccess,
+    UnauthorizedConfigurationChanges,
+    AuthenticationBypass,
+    ConfigurationExtraction,
+    CryptographicKeyExtraction,
+    SecurityControlBypass,
+)
 from core.test_suite import SUITE_NAME, STANDARD, STRESS
 from ui.suite_results_panel import SuiteResultsPanel
 from ui.dashboard_panel import DashboardPanel
@@ -21,22 +36,43 @@ from ui.dashboard_panel import DashboardPanel
 VALIDATION_CATEGORY = "Verification & Validation"
 SECURITY_CATEGORY = "Security Testing"
 SECURITY_CASES = (
-    "USB-02 - USB Driver Exploitation",
-    "USB-03 - Unauthorized Firmware Update",
-    "USB-04 - Device Impersonation",
-    "USB-07 - Malformed USB Descriptor Injection",
-    "USB-08 - USB Protocol Fuzzing",
-    "USB-11 - Unauthorized USB Device Access",
-    "USB-15 - Unauthorized USB Configuration Changes",
-    "USB-17 - Authentication Bypass via USB Commands",
-    "USB-18 - USB-Based Configuration Extraction",
-    "USB-19 - Cryptographic Key Extraction via USB",
-    "USB-20 - Security Control Bypass via USB",
-    "USB-22 - Firmware Downgrade Attack via USB",
-    "USB-25 - Unauthorized DFU Mode Entry",
+    DriverExploitationEvidence.name,
+    FirmwareUpdateEvidence.name,
+    DeviceImpersonationEvidence.name,
+    MalformedDescriptorInjection.name,
+    USBProtocolFuzzing.name,
+    UnauthorizedDeviceAccess.name,
+    UnauthorizedConfigurationChanges.name,
+    AuthenticationBypass.name,
+    ConfigurationExtraction.name,
+    CryptographicKeyExtraction.name,
+    SecurityControlBypass.name,
+    FirmwareDowngradeEvidence.name,
+    DFUEntryEvidence.name,
 )
+# Read-only descriptor-evidence cases: runnable, but the security assessment
+# stays blocked because the attack itself is not verified.
 SECURITY_EVIDENCE_CASES = {
     DFUEntryEvidence.name,
+    DriverExploitationEvidence.name,
+    FirmwareUpdateEvidence.name,
+    DeviceImpersonationEvidence.name,
+    FirmwareDowngradeEvidence.name,
+}
+# Active USB control-request probes: require an explicit hardware confirmation.
+ACTIVE_USB_CASES = {
+    USBProtocolFuzzing.name,
+    MalformedDescriptorInjection.name,
+}
+# Active serial command-channel cases: run like the named security reviews and
+# require a COM port.
+COMMAND_CHANNEL_CASES = {
+    UnauthorizedDeviceAccess.name,
+    UnauthorizedConfigurationChanges.name,
+    AuthenticationBypass.name,
+    ConfigurationExtraction.name,
+    CryptographicKeyExtraction.name,
+    SecurityControlBypass.name,
 }
 
 
@@ -88,6 +124,7 @@ class TestPanel(QGroupBox):
         self.selection_description = QLabel()
         self.selection_description.setWordWrap(True)
 
+        # Placed beside the run status by the main window so it is always visible.
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
@@ -98,6 +135,13 @@ class TestPanel(QGroupBox):
         self.hardware_checkbox.setToolTip("Enable real device interactions (pyusb/pyserial required)")
         self.mode_description = QLabel()
         self.mode_description.setWordWrap(True)
+        self.generic_probe_checkbox = QCheckBox("Generic Modbus probe")
+        self.generic_probe_checkbox.setToolTip(
+            "Send read-only Modbus RTU requests (Read Registers / Report Slave ID). "
+            "CDC Validation uses them when the port is silent; serial security reviews use "
+            "them when the device has no profile commands. Needs Hardware mode. "
+            "Off by default; never sends a write."
+        )
         self.hardware_checkbox.toggled.connect(self.update_mode_description)
         self.update_mode_description(False)
         self.suite_description = QLabel(
@@ -122,16 +166,12 @@ class TestPanel(QGroupBox):
         layout.addWidget(self.selection_description)
         layout.addWidget(self.hardware_checkbox)
         layout.addWidget(self.mode_description)
+        layout.addWidget(self.generic_probe_checkbox)
         layout.addWidget(self.suite_description)
         self.view_results_btn = QPushButton("View Results")
         self.view_results_btn.setEnabled(False)
         self.view_results_btn.clicked.connect(self.show_suite_results)
         layout.addWidget(self.view_results_btn)
-        layout.addWidget(QLabel("Progress"))
-        layout.addWidget(self.progress)
-        self.phase_label = QLabel("Ready")
-        self.phase_label.setWordWrap(True)
-        layout.addWidget(self.phase_label)
         layout.addStretch()
 
         self.setLayout(layout)
@@ -142,8 +182,6 @@ class TestPanel(QGroupBox):
         self.profile.clear()
         if self.category.currentText() == VALIDATION_CATEGORY:
             self.profile.addItem(SUITE_NAME, "available")
-            for name in STANDARD:
-                self.profile.addItem(name, "suite-only")
             for name in ("Enumeration Stress Test", "Reconnect Validation",
                          "Stability Validation", "Serial Console"):
                 self.profile.addItem(name, "available")
@@ -152,10 +190,14 @@ class TestPanel(QGroupBox):
                          "Storage Exposure Review"):
                 self.profile.addItem(name, "available")
             for name in SECURITY_CASES:
-                if name == USBProtocolFuzzing.name:
+                if name in ACTIVE_USB_CASES:
                     availability = "active-fuzzing"
+                elif name in SECURITY_EVIDENCE_CASES:
+                    availability = "evidence-only"
+                elif name in COMMAND_CHANNEL_CASES:
+                    availability = "available"
                 else:
-                    availability = "evidence-only" if name in SECURITY_EVIDENCE_CASES else "not-implemented"
+                    availability = "not-implemented"
                 self.profile.addItem(name, availability)
         self.profile.blockSignals(False)
         self.update_selection()
@@ -168,9 +210,7 @@ class TestPanel(QGroupBox):
 
     def update_selection(self):
         availability = self.profile.currentData()
-        if availability == "suite-only":
-            description = "Available within Standard USB Validation; not yet runnable separately."
-        elif availability == "not-implemented":
+        if availability == "not-implemented":
             description = f"{self.profile.currentText()}\nNot implemented yet. This security case cannot be run."
         elif availability == "evidence-only":
             description = (
@@ -179,11 +219,20 @@ class TestPanel(QGroupBox):
                 "the security assessment remains blocked because the attack is not verified."
             )
         elif availability == "active-fuzzing":
-            description = (
-                "Active hardware test: up to 100 malformed standard USB descriptor requests. "
-                "Requires a verifiable USB serial number and a compatible USB driver; "
-                "responses are evidence, not a security pass."
-            )
+            if self.profile.currentText() == MalformedDescriptorInjection.name:
+                description = (
+                    f"{self.profile.currentText()}\n"
+                    "Active hardware test: a bounded set of malformed standard USB descriptor requests. "
+                    "Requires a verifiable USB serial number and a compatible USB driver; "
+                    "responses are evidence, not a security pass."
+                )
+            else:
+                description = (
+                    f"{self.profile.currentText()}\n"
+                    "Active hardware test: up to 100 malformed standard USB descriptor requests. "
+                    "Requires a verifiable USB serial number and a compatible USB driver; "
+                    "responses are evidence, not a security pass."
+                )
         elif self.selected_device.get("discovery") == "usb" and availability == "available":
             description = "This workflow requires a COM port. Select a COM device to run it."
         elif self.category.currentText() == SECURITY_CATEGORY:
@@ -196,6 +245,25 @@ class TestPanel(QGroupBox):
         self.selection_description.setText(description)
         self.suite_description.setVisible(self.profile.currentText() == SUITE_NAME)
         self.activity_changed.emit()
+
+    def start_blocked_reason(self):
+        """Explain why START TEST is unavailable; empty when a test can start."""
+        if self.runner.running or self.suite_active:
+            return "A test is running or finishing. Wait for it to end."
+        if not self.selected_device:
+            return "Scan and select a device first."
+        if not self.selection_is_runnable():
+            if self.selected_device.get("discovery") == "usb":
+                return "This test needs a COM port. Change the device list to COM ports and scan."
+            return "The selected test case cannot be run."
+        return ""
+
+    def can_stop(self):
+        """True while a run, its reports or a serial console connection is active."""
+        return bool(
+            self.runner.running or self.suite_active
+            or (self.serial_console is not None and self.serial_console.is_connected)
+        )
 
     def start_test(self):
 
@@ -224,6 +292,7 @@ class TestPanel(QGroupBox):
         if profile == "Serial Console":
             if self.serial_console is None:
                 self.serial_console = SerialConsole(self)
+                self.serial_console.connection_changed.connect(self.activity_changed)
             self.serial_console.select_port(self.selected_device.get("port", ""))
             self.serial_console.show()
             self.serial_console.raise_()
@@ -239,11 +308,21 @@ class TestPanel(QGroupBox):
             self.serial_console.close()
 
         suite = profile == SUITE_NAME
-        if profile == USBProtocolFuzzing.name and self.hardware_checkbox.isChecked():
+        if profile in ACTIVE_USB_CASES and self.hardware_checkbox.isChecked():
+            if profile == MalformedDescriptorInjection.name:
+                title = "Run malformed USB descriptor injection?"
+                message = (
+                    "A bounded set of malformed USB descriptor requests will be sent to the selected device. "
+                    "This may disrupt or disconnect it. Use only an authorized lab device. Continue?"
+                )
+            else:
+                title = "Run USB protocol fuzzing?"
+                message = (
+                    "Up to 100 malformed USB control requests will be sent to the selected device. "
+                    "This may disrupt or disconnect it. Use only an authorized lab device. Continue?"
+                )
             answer = QMessageBox.question(
-                self, "Run USB protocol fuzzing?",
-                "Up to 100 malformed USB control requests will be sent to the selected device. "
-                "This may disrupt or disconnect it. Use only an authorized lab device. Continue?",
+                self, title, message,
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -293,6 +372,7 @@ class TestPanel(QGroupBox):
             self.category.setEnabled(False)
             self.profile.setEnabled(False)
             self.hardware_checkbox.setEnabled(False)
+            self.generic_probe_checkbox.setEnabled(False)
 
         if self.dashboard is not None:
              self.dashboard.increment_test_runs()
@@ -310,7 +390,8 @@ class TestPanel(QGroupBox):
             }
         self.runner.start(
             profile,
-            self.selected_device,
+            dict(self.selected_device,
+                 generic_probe_opt_in=self.generic_probe_checkbox.isChecked()),
             self.log_message,
             self.update_progress,
             use_hardware=self.hardware_checkbox.isChecked(),
@@ -343,6 +424,7 @@ class TestPanel(QGroupBox):
         self.category.setEnabled(True)
         self.profile.setEnabled(True)
         self.hardware_checkbox.setEnabled(True)
+        self.generic_probe_checkbox.setEnabled(True)
         self.suite_active = False
         self.update_serial_lock()
         self.activity_changed.emit()
@@ -354,7 +436,6 @@ class TestPanel(QGroupBox):
         self.activity_changed.emit()
 
     def set_phase(self, text):
-        self.phase_label.setText(text)
         self.phase_updated.emit(text)
 
     def update_mode_description(self, hardware):

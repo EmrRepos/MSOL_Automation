@@ -35,8 +35,46 @@ other operating systems, physical power draw or suspend/resume behavior.
 
 This single selector entry groups exactly seven checks: Enumeration Validation,
 Descriptor Validation, Descriptor Robustness Test, Endpoint Validation,
-CDC Validation, HID Validation and Storage Validation. Their individual
-selector entries are informational and cannot be run separately.
+CDC Validation, HID Validation and Storage Validation. They are not
+separate selector entries because they always run together.
+
+### Generic Modbus RTU fallback
+
+When a device has no profile commands of its own and the **Generic Modbus probe**
+option is enabled, the serial security reviews (USB-11/15/17/18/19/20) fall back to
+`generic_modbus_rtu.json`: read-only Modbus probes (Read Holding/Input Registers and
+Report Slave ID) at the common address 1 and the Micro Motion service address 111.
+A new Modbus RTU device therefore needs no per-device profile to get a read-only
+attack-surface result. The fallback is **off by default** (device flag
+`generic_probe_opt_in`, exposed as the "Generic Modbus probe" checkbox): with it off,
+nothing is sent to an unprofiled device. The fallback never sends a write;
+state-changing tests still require a device-specific profile and the active-write
+opt-in.
+
+### Add a Modbus read for a device (optional)
+
+With **Generic Modbus probe** and Hardware mode enabled, CDC Validation tries the
+Modbus reads in the device's own profile first, then the generic probes, and stops
+at the first reply. No setup is needed. To read a specific register instead, add an
+entry to `commands` in the profile (for example `micromotion_5700.json`):
+
+```json
+{
+  "name": "Read <what the register holds>",
+  "protocol": "modbus_rtu",
+  "payload": "hex:6F 03 <register high> <register low> 00 02",
+  "append_crc": true,
+  "verify_crc": true,
+  "read_only": true,
+  "required": false
+}
+```
+
+Give the request, not the reply, and leave out the CRC: it is calculated. Only
+functions 03, 04 and 11 are sent by CDC Validation. Add `"expect": "hex:..."` only
+for a value that is the same on every unit; a reply without it is a FAIL. The
+serial security reviews also use profile commands.
+
 The checks run sequentially and
 produces a live results table plus one combined PDF/CSV report set (no JSON).
 The checks run once. Automated profiles finish 10 seconds after the checks
@@ -64,7 +102,7 @@ the matched profile's serial settings. It sends no commands. Opening the port
 may change serial control lines; silence or inaccessible serial access is BLOCKED.
 Received data does not prove command acceptance.
 
-The Security Testing category lists 17 spreadsheet cases. USB-01, USB-05, USB-06,
+The Security Testing category lists 13 spreadsheet cases. USB-01, USB-05, USB-06,
 USB-09, USB-10, USB-12, USB-13 and USB-14 were removed because their current
 evidence overlaps standard validation; the distinct attacks they named have not
 been tested. USB-25 can collect read-only live DFU interface evidence for a
@@ -79,10 +117,23 @@ identity loss or a USB error other than a stall. Responses and backend-reported 
 are logged; the host or driver may reject a request before it reaches the device.
 the outcome remains BLOCKED because this limited probe cannot establish security or
 comprehensive fuzzing coverage. It can disrupt the device, so use an authorized lab
-device. The remaining spreadsheet cases are not implemented and cannot be started.
-They are distinct from the existing security reviews. Select **USB devices**
-to discover non-COM devices; other workflows still require COM selection. Driver
-restrictions or missing/ambiguous identity can prevent collection.
+device. USB-07 follows the same model with a bounded set of malformed descriptor
+requests (invalid descriptor types, out-of-range indices and oversized lengths).
+The remaining spreadsheet cases are now implemented in two honest families and are
+distinct from the three named security reviews. The read-only descriptor-evidence
+cases (USB-02, USB-03, USB-04, USB-22) collect live
+descriptor evidence (bound interface classes, DFU interfaces, self-asserted identity, firmware release) and stay BLOCKED because the
+attack itself is not verified and nothing is written to the device. The active
+serial cases (USB-11, USB-15, USB-17, USB-18, USB-19, USB-20) open the
+service port and report a valid unauthenticated reply as attack surface, not a
+vulnerability; a state-changing command is withheld unless the caller opts in
+(`active_write_opt_in`), and only a verified acknowledgement of an
+unauthenticated state-changing command is a confirmed vulnerability that fails the
+case. Serial cases and the CDC, HID and Storage reviews report BLOCKED, not PASS, when any
+check was not run or could not be verified. A rejected write is not a vulnerability.
+Select **USB devices** to discover non-COM devices; the active serial cases
+still require COM selection. Driver restrictions or missing/ambiguous identity can
+prevent collection.
 
 See [One-click applicable device suite](README.md#one-click-applicable-device-suite)
 for prerequisites, cancellation and outcome semantics. Descriptor Robustness

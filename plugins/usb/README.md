@@ -55,7 +55,8 @@ py -3.14 setup_environment.py
 
 These commands use the virtual environment directly; activation and PowerShell
 execution-policy changes are not required. Automated reports are saved in
-`reports/usb` under the current working directory. Source-run history and device
+`reports/usb` under the repository root, regardless of where the application was
+launched from. Source-run history and device
 profiles are stored under this plugin's directory.
 Generated profiles are stored in `plugins\usb\device_profiles` for source runs
 and `%LOCALAPPDATA%\USB_Pentest_Framework\device_profiles` for packaged runs.
@@ -99,10 +100,10 @@ USB_Pentest_Framework/
 |   |-- device_details_panel.py
 |   |-- test_panel.py
 |   |-- suite_results_panel.py
+|   |-- status_item.py              # Outcome colors for table cells
 |   |-- packet_analysis_dialog.py
 |   |-- report_center.py
-|   |-- log_panel.py
-|   `-- settings_dialog.py
+|   `-- log_panel.py
 |-- plugins/
 |   |-- base.py
 |   |-- enumeration_test.py
@@ -120,9 +121,9 @@ USB_Pentest_Framework/
 |   |-- stability_test.py
 |   |-- serial_comm_test.py
 |   `-- serial_console.py
-|-- device_profiles/                # JSON serial-protocol configuration
+|-- device_profiles/                # JSON serial-protocol configuration (incl. generic Modbus fallback)
 |-- tests/                          # Unit and headless GUI tests
-|-- reports/usb/                    # Default PDF/CSV reports, relative to working directory
+|-- reports/usb/                    # Default PDF/CSV reports, in the repository root
 |-- usb_tests.db                    # Local SQLite test history
 ```
 
@@ -135,6 +136,25 @@ USB_Pentest_Framework/
 
 Do not replace a production device's driver just to obtain a passing descriptor
 result. Unavailable evidence is not a hardware pass.
+
+### Descriptor recovery on Windows (CDC/serial devices)
+
+Windows binds CDC-ACM devices (such as the Micro Motion 5700) to the native
+`usbser` driver that provides the COM port. That driver blocks the libusb
+control transfers used to read interface, endpoint and string descriptors, so
+those checks would otherwise stay BLOCKED. In Hardware mode the suite falls back
+to the **USB hub driver**, which returns the cached descriptor tree through
+read-only `GET_DESCRIPTOR` IOCTLs -- the same technique USBView/UsbTreeView use.
+This recovers the full configuration, interface, endpoint and string descriptors
+and the CDC functional descriptors (Header, Call Management, ACM, Union) **without
+unbinding the driver or opening the COM port**. Descriptor and Endpoint checks can
+then be evaluated, and HID/Storage are SKIPPED when no such interface exists. CDC
+Validation listens for serial data, so it remains BLOCKED for a device that sends
+nothing until it is asked, unless **Generic Modbus probe** is enabled. With that
+option, a silent port is sent read-only Modbus requests (the device profile's own
+reads first, see [TEST_PROFILES.md](TEST_PROFILES.md)): a valid reply (including a
+Modbus exception) is a PASS, an invalid reply is a FAIL, and no reply is BLOCKED. See
+[core/win_usb_descriptors.py](core/win_usb_descriptors.py).
 
 ## 5. Key Features and Coverage
 
@@ -168,17 +188,27 @@ read-only probe does not establish that state-changing commands are accepted. Fo
 experiments, disconnect the automated test and use the Serial Console with
 device-documented commands and framing.
 
-The seven standard validations are listed individually for visibility but run
-only as part of **Standard USB Validation**. USB-08 sends up to 100 malformed
+The seven standard validations run only as part of **Standard USB Validation** and
+are listed below the test case selector. When **START TEST** is unavailable, the
+reason is shown below it. USB-08 sends up to 100 malformed
 standard GET_DESCRIPTOR requests to the selected authorized device after explicit
 confirmation. It can disrupt a device; a compatible USB driver and unique, readable
 USB serial number are required. The report records real responses and stalls, not
-a security pass or comprehensive fuzzing coverage. Security case USB-25 offers
-read-only DFU interface evidence; its assessment remains BLOCKED because attack
-behavior and policy are not tested. Security entries whose current evidence
-overlapped standard validation have been removed; the distinct attacks they
-named have not been tested. The other listed spreadsheet cases are not implemented. See
-[TEST_PROFILES.md](TEST_PROFILES.md) for limitations and device requirements.
+a security pass or comprehensive fuzzing coverage. USB-07 sends a bounded set of
+malformed USB descriptor requests under the same confirmation and requirements.
+The read-only descriptor-evidence cases (USB-02, USB-03, USB-04, USB-22 and
+USB-25) collect live descriptor evidence but keep a BLOCKED
+assessment, because the attack behavior and expected policy are not verified. The
+active serial cases (USB-11, USB-15, USB-17, USB-18, USB-19 and USB-20)
+open the service port and report a valid unauthenticated reply as attack surface,
+never as a vulnerability; a state-changing command is sent only when the caller
+opts in (`active_write_opt_in`), and only a verified acknowledgement of such a command is a
+confirmed vulnerability. Serial cases and the CDC, HID and Storage reviews report BLOCKED, not PASS, when any
+check was not run or could not be verified. A rejected write is not a vulnerability.
+Security entries whose current evidence overlapped
+standard validation have been removed; the distinct attacks they named have not
+been tested. See [TEST_PROFILES.md](TEST_PROFILES.md) for limitations and device
+requirements.
 
 ## 6. How to Run
 
@@ -193,7 +223,7 @@ named have not been tested. The other listed spreadsheet cases are not implement
 7. Click **VIEW REPORTS** to open Report Center and view saved PDF/CSV reports.
 
 On smaller windows, scroll the left sidebar to reach all test controls.
-Open **Settings** beside **Help** in the menu bar to view settings.
+**STOP TEST** is available only during a run or while the Serial Console is connected.
 The selected port remains selected when another port is detected; if it is
 disconnected, check the newly displayed selection before starting another run.
 The results tab opens automatically when the standard suite starts. **View Results**
@@ -214,7 +244,7 @@ preserves completed results. The standard suite does not repeat the checks.
 - **Separate profiles:** select the required stress, security, reconnect or stability profile, then click START TEST; review any confirmation first.
 - **Serial Console:** select it, click START TEST, configure device-specific framing, then Connect; a missing reply does not prove rejection.
 - **Packet analysis:** use Wireshark with USBPcap to capture authorized traffic,
-  stop recording, and save it as a classic USBPcap `.pcap` file, not PCAPNG.
+  stop recording, and save it as a USBPcap `.pcap` or `.pcapng` file.
   Open **USB PACKET ANALYSIS**, browse to the completed file, then click
   **Analyze and Save PDF/CSV**; select an observation row for packet evidence.
 
@@ -236,9 +266,11 @@ acceptance, firmware-signature enforcement or update success.
 
 ### Packet-analysis boundaries
 
-Classic USBPcap PCAP (link type 249) is supported, including Wireshark exports,
-both byte orders and microsecond/nanosecond timestamps. PCAPNG and other link
-types are not yet supported. Large declared snapshot limits are accepted;
+Both classic USBPcap PCAP and PCAPNG (link type 249) are supported, including
+Wireshark exports, both byte orders and microsecond/nanosecond timestamps.
+PCAPNG support reads Enhanced, obsolete and Simple Packet Blocks and honours each
+interface's declared timestamp resolution; multi-section files and non-USBPcap
+link types are rejected explicitly. Large declared snapshot limits are accepted;
 actual captured packets are limited to 1 MiB each.
 
 Analysis is local and read-only, labels observations by bus/address without
@@ -252,12 +284,15 @@ analysis cannot guarantee detection of every vulnerability.
 
 - **PDF:** summaries, outcome meanings, review actions, device details and
   evidence. The suite overview uses green for PASS, red for FAIL, orange for
-  BLOCKED and blue-grey for SKIPPED alongside text labels; detailed evidence and definitions follow.
+  BLOCKED and blue-grey for SKIPPED alongside text labels. The first page leads with the overall
+  result, then the reason and next step for each check that needs action; detailed evidence, logs
+  and definitions follow. Each page shows the run ID and page number.
 - **CSV:** tabular results with labelled evidence for further review.
 - **JSON reports are not generated.** Device-profile JSON remains configuration.
 
-Automated validation saves each PDF/CSV pair in `reports/usb` relative to the
-working directory, using the local date:
+Automated validation saves each PDF/CSV pair in `reports/usb` under the
+repository root (or the application data folder for the packaged executable),
+using the local date:
 
 ```text
 USB_Report_YYYY-MM-DD.pdf
@@ -269,7 +304,9 @@ reports are not replaced. Packet analysis suggests the same naming format but
 allows another destination and confirms replacement of existing PDF/CSV reports.
 Older reports are not moved.
 Report Center lists PDFs first and CSVs second, newest first within each group,
-and refreshes while open. Select a report to open it or permanently delete that
+and refreshes while open. It shows the result, test and device recorded in each
+report's CSV (`-` when that CSV is missing), and can search and filter the list.
+Select a report to open it or permanently delete that
 individual file after confirmation; deleting one format does not delete its pair.
 Reports saved elsewhere can be opened from their chosen location.
 Export errors are explicitly logged.

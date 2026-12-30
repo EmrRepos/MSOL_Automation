@@ -408,7 +408,7 @@ class ApplicableSuite:
             raise ValueError(f"Invalid plugin result: {outcome}")
         row.update(status=outcome["status"], details=list(outcome.get("details", [])))
         if name == "CDC Validation":
-            row["evidence"] += " + passive serial observation" if hardware else " (no live serial data)"
+            row["evidence"] += f" + {outcome.get('evidence', 'passive serial observation')}" if hardware else " (no live serial data)"
             if hardware:
                 if "driver_evidence" not in row:
                     row["driver_evidence"] = inspect_cdc_driver(device)

@@ -4,6 +4,7 @@ from PySide6.QtWidgets import (
 )
 from core.test_suite import SUITE_NAME
 from PySide6.QtCore import Qt
+from ui.status_item import style_status_item
 
 
 class SuiteResultsPanel(QDialog):
@@ -30,8 +31,9 @@ class SuiteResultsPanel(QDialog):
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(["Profile", "Status", "Seconds", "Evidence", "Details"])
         header = self.table.horizontalHeader()
-        for column in (0, 1, 2):
-            header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
+        for column, width in ((0, 190), (1, 110), (2, 80)):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
+            self.table.setColumnWidth(column, width)
         for column in (3, 4):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
         self.table.setWordWrap(True)
@@ -68,6 +70,8 @@ class SuiteResultsPanel(QDialog):
         for column, value in enumerate(values):
             item = QTableWidgetItem(value)
             item.setToolTip(value)
+            if column == 1:
+                style_status_item(item)
             self.table.setItem(row, column, item)
         self.table.resizeRowToContents(row)
 

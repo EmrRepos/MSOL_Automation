@@ -16,7 +16,31 @@ from core.findings import (
 )
 
 
+def classify_write_result(command, sent_ok, result):
+    """
+    Return (outcome, reason) for a state-changing probe.
+
+    ``accepted`` needs a validated positive acknowledgement and ``rejected`` an
+    explicit refusal. Silence, invalid replies, echoes and unrecognised bytes
+    prove neither, so they are ``unverified``.
+    """
+    if not sent_ok:
+        return "unverified", result.get("error", "no verified reply")
+    exception = result.get("modbus_exception")
+    if exception in (0x01, 0x02, 0x03):
+        return "rejected", f"Modbus exception 0x{exception:02X}"
+    if exception is not None:
+        return "unverified", f"Modbus exception 0x{exception:02X} does not show whether the write was applied"
+    if command.get("protocol") == "modbus_rtu" and result.get("crc_ok") is True:
+        return "accepted", "valid Modbus reply to the write request"
+    if result.get("expect_matched"):
+        return "accepted", "documented acknowledgement received"
+    return "unverified", "reply is not a recognised acknowledgement"
+
+
 class CDCSecurityReview(TestPlugin):
+
+    _probe_logger = None
     """
     Active serial-exposure review.
 
@@ -101,7 +125,7 @@ class CDCSecurityReview(TestPlugin):
         self._active_probe(device, port, report, logger)
         return report.result()
 
-    def _classify_commands(self, profile):
+    def _classify_commands(self, profile, allow_fallback=False):
         """
         Split profile commands into read-only and state-changing lists.
 
@@ -112,7 +136,7 @@ class CDCSecurityReview(TestPlugin):
         """
         read_only = []
         state_changing = []
-        for command in _profiles.commands(profile):
+        for command in _profiles.resolve_commands(profile, self._probe_logger, allow_fallback):
             if command.get("state_changing") or command.get("write") \
                     or command.get("read_only") is False:
                 state_changing.append(command)
@@ -140,6 +164,8 @@ class CDCSecurityReview(TestPlugin):
 
     def _active_probe(self, device, port, report, logger):
 
+        self._probe_logger = logger
+        self._generic_opt_in = bool(device.get("generic_probe_opt_in"))
         profile = _profiles.find_profile(device, logger=logger)
         settings = _profiles.serial_settings(profile)
 
@@ -163,7 +189,7 @@ class CDCSecurityReview(TestPlugin):
             ))
             return
 
-        read_only, state_changing = self._classify_commands(profile)
+        read_only, state_changing = self._classify_commands(profile, self._generic_opt_in)
 
         if not read_only and not state_changing:
             report.add(Finding(
@@ -197,6 +223,7 @@ class CDCSecurityReview(TestPlugin):
             return
 
         failures = []
+        pending_exception = None
 
         for command in commands:
             label = command.get("name", "probe")
@@ -228,18 +255,12 @@ class CDCSecurityReview(TestPlugin):
                     logger(f"[WARN] Read-only probe '{label}': {description}")
                     continue
                 if outcome == "exception":
-                    report.add(Finding(
-                        title=f"Service port returned a Modbus exception: {description}",
-                        severity=INFO,
-                        status=CONFIRMED,
-                        evidence=evidence,
-                        impact=(
-                            "A matching, CRC-valid exception response was "
-                            "received; no successful identification response "
-                            "was returned. This does not establish a vulnerability."
-                        ),
-                    ))
-                    return
+                    # Remember the first exception, but keep probing: another
+                    # read-only probe may still return data (attack surface).
+                    if pending_exception is None:
+                        pending_exception = (description, evidence)
+                    logger(f"[INFO] Read-only probe '{label}': Modbus exception {description}")
+                    continue
 
                 report.add(Finding(
                     title="Service port returned a valid Modbus identification "
@@ -263,13 +284,28 @@ class CDCSecurityReview(TestPlugin):
                 report.add(Finding(
                     title="Serial data received after a read-only probe",
                     severity=INFO,
-                    status=CONFIRMED,
+                    status=INCONCLUSIVE,
                     evidence=evidence,
                     impact=(
                         "The response was not interpreted as a specific "
                         "protocol reply; command acceptance is not verified."
                     ),
                 ))
+            return
+
+        if pending_exception is not None:
+            description, evidence = pending_exception
+            report.add(Finding(
+                title=f"Service port returned a Modbus exception: {description}",
+                severity=INFO,
+                status=INCONCLUSIVE,
+                evidence=evidence,
+                impact=(
+                    "A matching, CRC-valid exception response was "
+                    "received; no successful identification response "
+                    "was returned. This does not establish a vulnerability."
+                ),
+            ))
             return
 
         if failures:
@@ -287,6 +323,7 @@ class CDCSecurityReview(TestPlugin):
     @staticmethod
     def _classify_modbus_response(result):
         """Interpret the configured Modbus RTU Report Slave ID probe."""
+        read_functions = {0x03, 0x04, 0x11}
         try:
             request = bytes.fromhex(result.get("request", ""))
             response = bytes.fromhex(result.get("response", ""))
@@ -294,22 +331,25 @@ class CDCSecurityReview(TestPlugin):
             return "invalid", "Invalid request or response bytes"
         if result.get("crc_ok") is not True:
             return "invalid", "Response CRC was not verified"
-        if len(request) != 4 or request[1] != 0x11:
+        if len(request) < 4 or request[1] not in read_functions:
             return "invalid", "Unsupported Modbus probe"
-        if len(response) < 5 or response[0] != request[0]:
+        function = request[1]
+        if len(response) < 3 or response[0] != request[0]:
             return "invalid", "Invalid response length or device address"
-        if response[1] == (request[1] | 0x80):
+        if response[1] == (function | 0x80):
             if len(response) != 5:
                 return "invalid", "Invalid Modbus exception length"
             code = response[2]
             if code == 0x01:
                 return "exception", "0x01 Illegal Function; the requested function was rejected"
             return "exception", f"code 0x{code:02X}"
-        if response[1] != request[1]:
+        if response[1] != function:
             return "invalid", "Response function does not match the probe"
         if response[2] < 2 or len(response) != response[2] + 5:
-            return "invalid", "Invalid Report Slave ID byte count"
-        return "identification", "Valid identification response"
+            return "invalid", "Invalid Modbus read byte count"
+        if function == 0x11:
+            return "identification", "Valid identification response"
+        return "identification", f"Valid data response (function 0x{function:02X})"
 
     def _probe_state_changing(
         self, device, commands, port, settings, report, logger
@@ -355,7 +395,7 @@ class CDCSecurityReview(TestPlugin):
             )
 
             try:
-                _sent_ok, result = self._send(port, command, settings, logger)
+                sent_ok, result = self._send(port, command, settings, logger)
             except Exception as ex:
                 report.add(Finding(
                     title="State-changing probe could not be completed",
@@ -365,9 +405,9 @@ class CDCSecurityReview(TestPlugin):
                 ))
                 continue
 
-            accepted = result.get("response_len") or result.get("expect_matched")
+            outcome, reason = classify_write_result(command, sent_ok, result)
 
-            if accepted:
+            if outcome == "accepted":
                 report.add(Finding(
                     title="Device acts on unauthenticated state-changing "
                           "commands",
@@ -378,8 +418,8 @@ class CDCSecurityReview(TestPlugin):
                         f"TX: {result.get('request', '')}",
                         f"RX: {result.get('response', '')}"
                         f" ({result.get('response_len', 0)} bytes)",
-                        "The device accepted and acted on a state-changing "
-                        "request with no authentication step.",
+                        "The device acknowledged a state-changing request "
+                        "with no authentication step.",
                     ],
                     impact=(
                         "Security boundary crossed: any host that can open "
@@ -390,12 +430,16 @@ class CDCSecurityReview(TestPlugin):
                                 "state-changing commands on the service port.",
                 ))
             else:
+                rejected = outcome == "rejected"
                 report.add(Finding(
-                    title="Device did not act on the state-changing probe",
-                    severity=INFO,
-                    status=NOT_AFFECTED,
+                    title="Device rejected the state-changing probe" if rejected
+                          else "State-changing probe result could not be verified",
+                    severity=INFO if rejected else MEDIUM,
+                    status=NOT_AFFECTED if rejected else INCONCLUSIVE,
                     evidence=[
                         f"Probe: {label}",
-                        f"Result: {result.get('error', 'no effect observed')}",
+                        f"TX: {result.get('request', '')}",
+                        f"RX: {result.get('response', '')}",
+                        f"Result: {reason}",
                     ],
                 ))

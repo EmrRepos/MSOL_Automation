@@ -57,6 +57,37 @@ class ModbusReplyTests(unittest.TestCase):
         self.assertEqual(command["protocol"], "modbus_rtu")
 
 
+class GenericModbusFallbackTests(unittest.TestCase):
+    def test_generic_modbus_profile_is_read_only(self):
+        probes = device_profile.fallback_commands()
+        self.assertTrue(probes)
+        for command in probes:
+            self.assertEqual(command["protocol"], "modbus_rtu")
+            self.assertNotEqual(command.get("read_only"), False)
+            self.assertFalse(command.get("state_changing"))
+            self.assertFalse(command.get("write"))
+
+    def test_resolve_commands_keeps_device_specific_commands(self):
+        own = [{"name": "own", "payload": "hex:01 03"}]
+        resolved = device_profile.resolve_commands({"commands": own})
+        self.assertEqual([c["name"] for c in resolved], ["own"])
+
+    def test_resolve_commands_falls_back_when_profile_has_no_commands(self):
+        logs = []
+        resolved = device_profile.resolve_commands({"commands": []}, logs.append, allow_fallback=True)
+        self.assertEqual(resolved, device_profile.fallback_commands())
+        self.assertTrue(any("fallback" in line.lower() for line in logs))
+
+    def test_discovered_device_without_profile_gets_fallback_probes(self):
+        # A brand-new device has only a command-free discovered profile; the
+        # serial security cases should still have read-only probes to send.
+        device = {"vid": "aaaa", "pid": "bbbb", "port": "COM50"}
+        self.assertEqual(device_profile.resolve_commands(device_profile.find_profile(device)), [])
+        resolved = device_profile.resolve_commands(
+            device_profile.find_profile(device), allow_fallback=True)
+        self.assertEqual(resolved, device_profile.fallback_commands())
+
+
 class SerialFramingTests(unittest.TestCase):
     def assert_framing(self, factory):
         self.assertTrue(factory.call_args_list)

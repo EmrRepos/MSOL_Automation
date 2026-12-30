@@ -14,6 +14,10 @@ def main():
         data_dir = Path(os.environ["LOCALAPPDATA"]) / "USB_Pentest_Framework"
         data_dir.mkdir(parents=True, exist_ok=True)
         os.chdir(data_dir)
+    else:
+        # Report paths are relative; keep them in <repository>/reports/usb
+        # regardless of where the application was launched from.
+        os.chdir(Path(__file__).resolve().parents[2])
 
     app = QApplication(sys.argv)
     app.setStyleSheet(LIGHT_THEME)

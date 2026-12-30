@@ -1,3 +1,6 @@
+import re
+
+from PySide6.QtGui import QColor, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QGroupBox,
     QVBoxLayout,
@@ -5,6 +8,9 @@ from PySide6.QtWidgets import (
     QTextEdit,
     QPushButton
 )
+
+from core.theme import LOG_COLORS
+
 
 class LogPanel(QGroupBox):
 
@@ -40,7 +46,19 @@ class LogPanel(QGroupBox):
         self.clear_btn.clicked.connect(self.clear_logs)
 
     def log(self, message):
-        self.logs.append(message)
+        # A separate cursor leaves the user's selection and scroll position alone.
+        match = re.match(r"\[(\w+)\]", message)
+        text_format = QTextCharFormat()
+        text_format.setForeground(QColor(LOG_COLORS.get(match[1] if match else "", "#FFFFFF")))
+        scroll = self.logs.verticalScrollBar()
+        follow = scroll.value() == scroll.maximum()
+        cursor = QTextCursor(self.logs.document())
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        if not self.logs.document().isEmpty():
+            cursor.insertBlock()
+        cursor.insertText(message, text_format)
+        if follow:
+            scroll.setValue(scroll.maximum())
 
     def clear_logs(self):
         self.logs.clear()

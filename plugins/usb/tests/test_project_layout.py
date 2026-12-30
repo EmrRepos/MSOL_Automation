@@ -7,7 +7,7 @@ import tempfile
 from contextlib import closing
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from core import database, device_profile
 
@@ -16,8 +16,9 @@ ROOT = Path(__file__).resolve().parents[1]
 CORE_MODULES = {
     "com_port_manager", "database", "device_manager", "device_profile",
     "findings", "hardware_helpers", "packet_analysis",
-    "report_generator", "report_paths", "serial_evidence", "test_runner",
+    "reconnect_cycles", "report_generator", "report_paths", "serial_evidence", "test_runner",
     "test_suite", "theme", "usb_class_mapper",
+    "usb_device_manager", "win_usb_descriptors",
 }
 
 
@@ -134,6 +135,23 @@ class ProjectLayoutTests(unittest.TestCase):
                 self.assertEqual(old_database.read_bytes(), b"existing history")
                 with closing(sqlite3.connect(target)) as connection:
                     self.assertEqual(connection.execute("SELECT COUNT(*) FROM test_history").fetchone()[0], 2)
+            finally:
+                os.chdir(old_cwd)
+
+    def test_source_launch_uses_repository_root_for_reports(self):
+        import main
+        old_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as folder:
+            try:
+                os.chdir(folder)
+                with patch.object(main, "QApplication") as application, \
+                     patch.object(main, "MainWindow") as window, \
+                     patch.object(main.sys, "frozen", False, create=True), \
+                     self.assertRaises(SystemExit):
+                    application.return_value.exec.return_value = 0
+                    window.side_effect = lambda: self.assertEqual(Path.cwd(), ROOT.parents[1]) or Mock()
+                    main.main()
+                window.assert_called_once_with()
             finally:
                 os.chdir(old_cwd)
 

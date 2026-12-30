@@ -178,6 +178,9 @@ class FindingReport:
     def attack_surface(self):
         return [f for f in self.findings if f.is_attack_surface]
 
+    def unverified(self):
+        return [f for f in self.findings if f.status in (INCONCLUSIVE, POTENTIAL)]
+
     def highest_severity(self):
         vulns = self.confirmed_vulns()
         if not vulns:
@@ -188,49 +191,47 @@ class FindingReport:
         """
         Produce ``{"status", "passed", "total", "details"}``.
 
-        A finding "passes" (is not a problem) unless it is a confirmed
-        vulnerability. ``ATTACK_SURFACE``, ``INCONCLUSIVE`` and ``POTENTIAL``
-        findings all pass, because none of them is a proven weakness, but they
-        remain visible in the log and in ``details`` so the reviewer sees what
-        the device exposes and what could not be verified.
+        ``FAIL``    - at least one confirmed vulnerability.
+        ``BLOCKED`` - no confirmed vulnerability, but at least one check is
+                      ``INCONCLUSIVE`` or ``POTENTIAL``, so nothing was proven.
+        ``PASS``    - every check was verified and none is a vulnerability.
+                      Confirmed ``ATTACK_SURFACE`` findings still pass.
+
+        Vulnerabilities and unverified checks are not counted as passed.
         """
         total = len(self.findings)
         vulns = self.confirmed_vulns()
         surface = self.attack_surface()
-        passed = total - len(vulns)
+        unverified = self.unverified()
 
         self._logger("--------------------------------")
 
         if vulns:
+            status = "FAIL"
             self._logger(
                 f"[FAIL] Review Result : {len(vulns)} confirmed "
                 f"vulnerability(ies); highest severity "
                 f"{self.highest_severity()}"
             )
+        elif unverified:
+            status = "BLOCKED"
+            self._logger(
+                f"[BLOCKED] Review Result : no confirmed vulnerabilities, but "
+                f"{len(unverified)} check(s) could not be verified"
+            )
         else:
-            if surface:
-                self._logger(
-                    f"[PASS] Review Result : no confirmed vulnerabilities; "
-                    f"{len(surface)} attack-surface item(s) documented "
-                    f"(capability, not a proven weakness)"
+            status = "PASS"
+            self._logger(
+                "[PASS] Review Result : no confirmed vulnerabilities"
+                + (
+                    f"; {len(surface)} attack-surface item(s) documented "
+                    "(capability, not a proven weakness)" if surface else ""
                 )
-            else:
-                inconclusive = sum(
-                    1 for f in self.findings if f.status == INCONCLUSIVE
-                )
-                if inconclusive:
-                    self._logger(
-                        f"[PASS] Review Result : no confirmed vulnerabilities "
-                        f"({inconclusive} check(s) could not be verified)"
-                    )
-                else:
-                    self._logger(
-                        "[PASS] Review Result : no confirmed vulnerabilities"
-                    )
+            )
 
         return {
-            "status": "FAIL" if vulns else "PASS",
-            "passed": passed,
+            "status": status,
+            "passed": total - len(vulns) - len(unverified),
             "total": total,
             "details": [f.summary() for f in self.findings],
         }
