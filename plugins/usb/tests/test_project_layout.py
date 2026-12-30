@@ -18,7 +18,7 @@ CORE_MODULES = {
     "findings", "hardware_helpers", "packet_analysis",
     "reconnect_cycles", "report_generator", "report_paths", "serial_evidence", "test_runner",
     "test_suite", "theme", "usb_class_mapper",
-    "usb_device_manager",
+    "usb_device_manager", "win_usb_descriptors",
 }
 
 

@@ -137,6 +137,25 @@ USB_Pentest_Framework/
 Do not replace a production device's driver just to obtain a passing descriptor
 result. Unavailable evidence is not a hardware pass.
 
+### Descriptor recovery on Windows (CDC/serial devices)
+
+Windows binds CDC-ACM devices (such as the Micro Motion 5700) to the native
+`usbser` driver that provides the COM port. That driver blocks the libusb
+control transfers used to read interface, endpoint and string descriptors, so
+those checks would otherwise stay BLOCKED. In Hardware mode the suite falls back
+to the **USB hub driver**, which returns the cached descriptor tree through
+read-only `GET_DESCRIPTOR` IOCTLs -- the same technique USBView/UsbTreeView use.
+This recovers the full configuration, interface, endpoint and string descriptors
+and the CDC functional descriptors (Header, Call Management, ACM, Union) **without
+unbinding the driver or opening the COM port**. Descriptor and Endpoint checks can
+then be evaluated, and HID/Storage are SKIPPED when no such interface exists. CDC
+Validation listens for serial data, so it remains BLOCKED for a device that sends
+nothing until it is asked, unless **Generic Modbus probe** is enabled. With that
+option, a silent port is sent read-only Modbus requests (the device profile's own
+reads first, see [TEST_PROFILES.md](TEST_PROFILES.md)): a valid reply (including a
+Modbus exception) is a PASS, an invalid reply is a FAIL, and no reply is BLOCKED. See
+[core/win_usb_descriptors.py](core/win_usb_descriptors.py).
+
 ## 5. Key Features and Coverage
 
 | Feature | Scope and coverage |

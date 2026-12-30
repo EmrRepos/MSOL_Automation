@@ -137,9 +137,10 @@ class TestPanel(QGroupBox):
         self.mode_description.setWordWrap(True)
         self.generic_probe_checkbox = QCheckBox("Generic Modbus probe")
         self.generic_probe_checkbox.setToolTip(
-            "When a device has no profile of its own, send read-only Modbus RTU probes "
-            "(Read Registers / Report Slave ID) so the serial security reviews still have "
-            "something to send. Off by default; never sends a write."
+            "Send read-only Modbus RTU requests (Read Registers / Report Slave ID). "
+            "CDC Validation uses them when the port is silent; serial security reviews use "
+            "them when the device has no profile commands. Needs Hardware mode. "
+            "Off by default; never sends a write."
         )
         self.hardware_checkbox.toggled.connect(self.update_mode_description)
         self.update_mode_description(False)

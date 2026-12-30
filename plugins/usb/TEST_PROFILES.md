@@ -51,6 +51,30 @@ nothing is sent to an unprofiled device. The fallback never sends a write;
 state-changing tests still require a device-specific profile and the active-write
 opt-in.
 
+### Add a Modbus read for a device (optional)
+
+With **Generic Modbus probe** and Hardware mode enabled, CDC Validation tries the
+Modbus reads in the device's own profile first, then the generic probes, and stops
+at the first reply. No setup is needed. To read a specific register instead, add an
+entry to `commands` in the profile (for example `micromotion_5700.json`):
+
+```json
+{
+  "name": "Read <what the register holds>",
+  "protocol": "modbus_rtu",
+  "payload": "hex:6F 03 <register high> <register low> 00 02",
+  "append_crc": true,
+  "verify_crc": true,
+  "read_only": true,
+  "required": false
+}
+```
+
+Give the request, not the reply, and leave out the CRC: it is calculated. Only
+functions 03, 04 and 11 are sent by CDC Validation. Add `"expect": "hex:..."` only
+for a value that is the same on every unit; a reply without it is a FAIL. The
+serial security reviews also use profile commands.
+
 The checks run sequentially and
 produces a live results table plus one combined PDF/CSV report set (no JSON).
 The checks run once. Automated profiles finish 10 seconds after the checks

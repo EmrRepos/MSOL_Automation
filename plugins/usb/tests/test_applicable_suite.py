@@ -720,7 +720,7 @@ class SuiteReportTests(unittest.TestCase):
         self.assertIn("Abbreviations", text)
         self.assertIn("Communications Device Class", text)
         self.assertIn("Vendor Identifier", text)
-        self.assertIn("Interfaces / item 1 / Interface class 2", " ".join(text.split()))
+        self.assertIn("Interface 0 / Class 0x02 (Communications)", " ".join(text.split()))
         self.assertNotIn("Windows Management Instrumentation", text)
         self.assertNotIn("{", text)
         self.assertNotIn("}", text)

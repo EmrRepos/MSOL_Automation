@@ -108,6 +108,108 @@ def action_reasons(row):
     return lines
 
 
+USB_SPEEDS = {
+    1: "Low speed (1.5 Mbps)", 2: "Full speed (12 Mbps)", 3: "High speed (480 Mbps)",
+    4: "SuperSpeed (5 Gbps)", 5: "SuperSpeed Plus (10 Gbps)",
+}
+USB_CLASSES = {
+    0x01: "Audio", 0x02: "Communications", 0x03: "HID", 0x07: "Printer", 0x08: "Mass Storage",
+    0x09: "Hub", 0x0A: "CDC Data", 0x0B: "Smart Card", 0x0E: "Video", 0xE0: "Wireless Controller",
+    0xEF: "Miscellaneous", 0xFE: "Application Specific", 0xFF: "Vendor Specific",
+}
+
+
+def _code(value, name=None):
+    if not isinstance(value, int):
+        return value
+    return f"0x{value:02X} ({name})" if name else f"0x{value:02X}"
+
+
+def _functional_text(item):
+    """Describe one class-specific interface descriptor on a single line."""
+    if "error" in item:
+        return f"{item['error']}; raw {item.get('raw')}"
+    parts = []
+    if "bcdCDC" in item:
+        parts.append(f"CDC version {item['bcdCDC']}")
+    if "bmCapabilities" in item:
+        parts.append(f"Capabilities {_code(item['bmCapabilities'], ', '.join(item.get('capabilities', [])))}")
+    if "bDataInterface" in item:
+        parts.append(f"data interface {item['bDataInterface']}")
+    if "bMasterInterface" in item:
+        parts.append(f"Master interface {item['bMasterInterface']}")
+        parts.append(f"slave interface {', '.join(map(str, item['bSlaveInterfaces']))}")
+    return "; ".join(parts) or f"raw {item.get('raw', 'not recorded')}"
+
+
+def _endpoint_text(endpoint):
+    attrs, raw = endpoint.get("bmAttributes"), endpoint.get("wMaxPacketSize")
+    if not isinstance(attrs, int) or not isinstance(raw, int):
+        return "Incomplete endpoint descriptor"
+    kind = ("Control", "Isochronous", "Bulk", "Interrupt")[attrs & 3]
+    direction = "IN" if endpoint["bEndpointAddress"] & 0x80 else "OUT"
+    text = f"{kind} {direction}, {raw & 0x7FF} bytes"
+    if raw >> 11 & 3:
+        text += f" x {(raw >> 11 & 3) + 1}"
+    if endpoint.get("bInterval") is not None:
+        text += f", interval {endpoint['bInterval']}"
+    return text
+
+
+def readable_snapshot(info):
+    """Decode a raw USB descriptor snapshot for people; the stored evidence is unchanged."""
+    if not isinstance(info, dict):
+        return info
+    shown = {key: value for key, value in info.items() if key not in ("config", "interfaces")}
+    if info.get("speed") in USB_SPEEDS:
+        shown["speed"] = USB_SPEEDS[info["speed"]]
+    config = info.get("config")
+    if isinstance(config, dict):
+        attrs, power = config.get("bmAttributes"), config.get("bMaxPower")
+        details = {"Interfaces": config.get("bNumInterfaces"), "Value": config.get("bConfigurationValue")}
+        if config.get("wTotalLength") is not None:
+            details["Total length"] = f"{config['wTotalLength']} bytes"
+        if isinstance(attrs, int):
+            details["Attributes"] = _code(attrs, ("self-powered" if attrs & 0x40 else "bus-powered")
+                                         + (", remote wakeup" if attrs & 0x20 else ""))
+        if isinstance(power, int):
+            details["Maximum power"] = f"{power * (8 if (info.get('speed') or 0) >= 4 else 2)} mA"
+        shown["Configuration"] = details
+    else:
+        shown["Configuration"] = config
+    interfaces = info.get("interfaces")
+    if not interfaces:
+        shown["Interfaces"] = interfaces
+        return shown
+    for position, interface in enumerate(interfaces):
+        if not isinstance(interface, dict):
+            shown[f"Interface item {position + 1}"] = interface
+            continue
+        code, subclass = interface.get("bInterfaceClass"), interface.get("bInterfaceSubClass")
+        details = {
+            "Class": _code(code, USB_CLASSES.get(code)),
+            "Subclass": _code(subclass, "Abstract Control Model" if (code, subclass) == (2, 2) else None),
+            "Protocol": _code(interface.get("bInterfaceProtocol")),
+            "Endpoints declared": interface.get("bNumEndpoints"),
+        }
+        for index, item in enumerate(interface.get("class_specific", []), 1):
+            family = "CDC" if code == 2 else "Class-specific"
+            label = f"{family} {item.get('name')}"
+            details[f"{label} ({index})" if label in details else label] = _functional_text(item)
+        if "endpoint_error" in interface:
+            details["Endpoint error"] = interface["endpoint_error"]
+        for index, endpoint in enumerate(interface.get("endpoints", []), 1):
+            address = endpoint.get("bEndpointAddress")
+            label = f"Endpoint 0x{address:02X}" if isinstance(address, int) else f"Endpoint item {index}"
+            details[f"{label} ({index})" if label in details else label] = (
+                _endpoint_text(endpoint) if isinstance(address, int) else "Incomplete endpoint descriptor")
+        label = f"Interface {interface.get('bInterfaceNumber', position)}"
+        if interface.get("bAlternateSetting"):
+            label += f" alt {interface['bAlternateSetting']}"
+        shown[f"{label} (item {position + 1})" if label in shown else label] = details
+    return shown
+
+
 def readable_pairs(value, prefix=""):
     """Flatten structured evidence into (label, value) pairs, never an inline dictionary."""
     if isinstance(value, dict):
@@ -479,8 +581,9 @@ class ReportGenerator:
                         "details": readable_text(row["details"]),
                         "log": readable_text(row["log"]),
                         **{key: readable_text(row.get(key, "")) for key in (
-                            "observed_at", "observed_device", "driver_evidence", "descriptor_snapshot"
+                            "observed_at", "observed_device", "driver_evidence"
                         )},
+                        "descriptor_snapshot": readable_text(readable_snapshot(row.get("descriptor_snapshot", ""))),
                         "report_errors": "\n".join(result["report_errors"]),
                         "revalidation": readable_text(result.get("validation", {})),
                         "samples": readable_text(row.get("samples", [])),
@@ -611,7 +714,7 @@ class ReportGenerator:
             for key, label in (("driver_evidence", "Driver evidence"), ("descriptor_snapshot", "Descriptor snapshot")):
                 if row.get(key):
                     pdf.text(label, "Bold")
-                    pdf.facts(row[key])
+                    pdf.facts(readable_snapshot(row[key]) if key == "descriptor_snapshot" else row[key])
             if row.get("samples"):
                 pdf.heading("Revalidation samples", 3)
                 for index, sample in enumerate(row["samples"], 1):

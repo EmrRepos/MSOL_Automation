@@ -6,9 +6,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from core import reconnect_cycles
-from core.hardware_helpers import serial_receive
+from core.hardware_helpers import modbus_crc, serial_receive
 from core.test_runner import TestRunner
-from plugins.cdc_test import CDCValidationTest
+from plugins.cdc_test import CDCValidationTest, modbus_read_probes
 from plugins.reconnect_test import ReconnectValidationTest
 from plugins.stability_test import StabilityValidationTest
 from plugins.security_descriptor_evidence import DFUEntryEvidence
@@ -356,6 +356,108 @@ class MalformedDescriptorInjectionTests(unittest.TestCase):
         self.assertEqual(plugin.execute(DEVICE, Mock(), False)["status"], "BLOCKED")
         self.assertEqual(plugin.execute(dict(DEVICE, serial="N/A"), Mock(), True)["status"], "BLOCKED")
         self.usb_device.ctrl_transfer.assert_not_called()
+
+
+class FakeSerial:
+    """Serial port that answers each Modbus request with the reply for its address/function."""
+
+    def __init__(self, replies, sent):
+        self.replies, self.sent, self.pending = replies, sent, b""
+
+    def write(self, request):
+        self.sent.append(bytes(request))
+        self.pending = self.replies.get(bytes(request[:2]), b"")
+
+    def read(self, _size):
+        data, self.pending = self.pending, b""
+        return data
+
+    def reset_input_buffer(self): pass
+    reset_output_buffer = flush = close = reset_input_buffer
+
+
+class CDCModbusReadTests(unittest.TestCase):
+    @staticmethod
+    def frame(text):
+        data = bytes.fromhex(text)
+        return data + modbus_crc(data).to_bytes(2, "little")
+
+    def run_check(self, replies, opt_in=True, passive=(b"", None), open_error=None, commands=()):
+        sent = []
+        opened = Mock(side_effect=open_error or (lambda **_: FakeSerial(replies, sent)))
+        with patch("serial.Serial", opened), patch("core.hardware_helpers.time.sleep"), \
+             patch("plugins.cdc_test.device_profile.find_profile", return_value={"commands": list(commands)}), \
+             patch("plugins.cdc_test.hardware_helpers.serial_receive", return_value=passive):
+            result = CDCValidationTest().execute(
+                {"port": "COM6", "vid": "15A2", "pid": "0400", "generic_probe_opt_in": opt_in},
+                lambda *_: None, use_hardware=True)
+        return result, sent
+
+    def test_nothing_is_sent_without_opt_in_or_when_device_already_talks(self):
+        reply = {b"\x01\x03": self.frame("01 03 02 00 2a")}
+        result, sent = self.run_check(reply, opt_in=False)
+        self.assertEqual((result["status"], sent), ("BLOCKED", []))
+        result, sent = self.run_check(reply, passive=(b"hello", None))
+        self.assertEqual((result["status"], sent), ("PASS", []))
+
+    def test_valid_data_passes_and_stops_at_first_reply(self):
+        result, sent = self.run_check({b"\x01\x03": self.frame("01 03 02 00 2a")})
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(sent, [self.frame("01 03 00 00 00 01")])
+        self.assertIn(sent[0].hex(" "), " ".join(result["details"]))
+
+    def test_exception_from_service_address_passes_with_note(self):
+        result, sent = self.run_check({b"\x6f\x03": self.frame("6f 83 02")})
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual([item[0] for item in sent], [1, 1, 0x6F])
+        self.assertIn("exception 0x02 (illegal data address)", " ".join(result["details"]))
+
+    def test_corrupt_reply_fails(self):
+        result, sent = self.run_check({b"\x01\x03": bytes.fromhex("01 03 02 00 2a 00 00")})
+        self.assertEqual((result["status"], len(sent)), ("FAIL", 1))
+
+    def test_silence_echo_and_busy_port_are_blocked(self):
+        result, sent = self.run_check({})
+        self.assertEqual((result["status"], len(sent)), ("BLOCKED", 4))
+        echo = self.frame("01 03 00 00 00 01")
+        self.assertEqual(self.run_check({b"\x01\x03": echo})[0]["status"], "BLOCKED")
+        result, sent = self.run_check({}, open_error=OSError("Access is denied"))
+        self.assertEqual((result["status"], sent), ("BLOCKED", []))
+
+    def test_profile_read_is_used_first_and_its_value_reported(self):
+        replies = {b"\x6f\x03": bytes.fromhex("6f030438414139d8c3")}
+        base = {"name": "Read ID", "protocol": "modbus_rtu"}
+        for payload in ("hex:6f 03 00 10 00 02", "hex:" + self.frame("6f 03 00 10 00 02").hex()):
+            with self.subTest(payload=payload):
+                result, sent = self.run_check(replies, commands=[dict(base, payload=payload)])
+                self.assertEqual(result["status"], "PASS")
+                self.assertEqual(sent, [self.frame("6f 03 00 10 00 02")])
+                self.assertIn("38 41 41 39 (text '8AA9')", " ".join(result["details"]))
+        for expect, status in (("hex:38 41 41 39", "PASS"), ("hex:31 32 33 34", "FAIL"), ("hex:zz", "BLOCKED")):
+            with self.subTest(expect=expect):
+                command = dict(base, payload="hex:6f 03 00 10 00 02", expect=expect)
+                self.assertEqual(self.run_check(replies, commands=[command])[0]["status"], status)
+
+    def test_generic_reads_follow_a_silent_profile_read_without_repeats(self):
+        own = {"name": "ID", "protocol": "modbus_rtu", "payload": "hex:6f 11"}
+        result, sent = self.run_check({b"\x6f\x03": self.frame("6f 83 02")}, commands=[own])
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual([item[:2].hex() for item in sent], ["6f11", "0103", "0104", "6f03"])
+        self.assertEqual(len(self.run_check({}, commands=[own])[1]), 4)
+
+    def test_profile_write_is_never_sent(self):
+        command = {"name": "Write", "protocol": "modbus_rtu", "read_only": True,
+                   "payload": "hex:6f1015ab000204313233343a09"}
+        _, sent = self.run_check({}, commands=[command])
+        self.assertEqual(len(sent), 4)
+        self.assertTrue(all(request[1] in (0x03, 0x04, 0x11) for request in sent))
+
+    def test_replaced_probe_file_cannot_add_writes_or_broadcasts(self):
+        commands = [{"name": name, "payload": payload, "read_only": True} for name, payload in (
+            ("write", "hex:01 06 00 00 00 01"), ("broadcast", "hex:00 03 00 00 00 01"),
+            ("bad", "hex:zz"), ("read", "hex:01 03 00 00 00 01"))]
+        with patch("plugins.cdc_test.device_profile.fallback_commands", return_value=commands):
+            self.assertEqual([probe[0] for probe in modbus_read_probes(lambda *_: None)], ["read"])
 
 
 if __name__ == "__main__":
