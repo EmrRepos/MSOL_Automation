@@ -20,7 +20,7 @@ class SecurityProfile:
 
     @classmethod
     def load(cls, path: str) -> 'SecurityProfile':
-        with Path(path).open(encoding='utf-8') as stream:
+        with Path(path).open(encoding='utf-8-sig') as stream:
             data = json.load(stream)
         fields = {'name', 'target', 'policy_reference', 'network_vantage', 'read_access'}
         if not isinstance(data, dict) or set(data) != fields:

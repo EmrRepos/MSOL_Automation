@@ -293,7 +293,9 @@ class LiveTestRunner:
                                     run['stop_reason'] or 'Dependency unavailable or no session was established.')
             if progress:
                 progress(f"{result['id']}: {result['status']} - {result['detail']}")
-        if len(identities) == 1:
+        # TCP and UDP replies may differ only in dynamic fields; compare whenever the stable metadata agrees.
+        compared = [name for name in attribute_values if name != 'status']
+        if len({tuple(getattr(identity, name) for name in compared) for identity in identities}) == 1:
             identity_values = asdict(identities[0])
             for name, value in attribute_values.items():
                 if name == 'status':
@@ -313,6 +315,7 @@ class LiveTestRunner:
     def _run_udp_only(self, target: str, operator: str, cancel: threading.Event,
                       progress: Callable[[str], None] | None) -> dict:
         started = time.monotonic()
+        started_at = datetime.now(timezone.utc).isoformat()
         result = {identifier: {'id': identifier, 'title': title, 'status': 'not_run',
                                'detail': 'Not selected for this run.', 'exchange_indices': []}
                   for identifier, title in LIVE_CASES}
@@ -349,7 +352,7 @@ class LiveTestRunner:
             identity_detail = None
         run = {
             'suite': 'bounded-identity-baseline-v1', 'target': target, 'operator': operator.strip(),
-            'authorization_attested': True, 'started_at_utc': datetime.now(timezone.utc).isoformat(),
+            'authorization_attested': True, 'started_at_utc': started_at,
             'selected_case': 'ENIP-06', 'selected_cases': ['ENIP-06'], 'supporting_cases': [],
             'outcome': outcome, 'stop_reason': stop_reason, 'unexpected_replies': [],
             'limits': {'max_requests': 1, 'max_sessions': 0, 'max_payload_bytes': 16384,
@@ -444,7 +447,7 @@ class SelectedTestRunner:
             'completed_at_utc': datetime.now(timezone.utc).isoformat(),
             'elapsed_ms': round((time.monotonic() - started) * 1000, 3),
             'outcome': outcome, 'stop_reason': stop_reason, 'device_checks': device_checks, 'unexpected_replies': baseline['unexpected_replies'],
-            'limits': {'max_requests': 42, 'max_sessions': 2, 'request_timeout_seconds': self.timeout,
+            'limits': {'max_requests': baseline['limits']['max_requests'] + 30, 'max_sessions': 2, 'request_timeout_seconds': self.timeout,
                        'baseline': baseline['limits'], 'fuzz': fuzz_run['limits'] if fuzz_run else None},
             'identities': baseline['identities'], 'attribute_values': baseline['attribute_values'],
             'test_results': baseline['test_results'] + fuzz_results,

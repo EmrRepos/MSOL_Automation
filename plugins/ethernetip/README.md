@@ -12,10 +12,9 @@ a complete implementation of the CIP specifications.
 The standalone EtherNet/IP implementation uses Python 3.10+ and the standard
 library with Tkinter. For the shared Windows environment used by both plugins,
 follow the [repository setup](../../README.md#setup) using Python 3.14 x64.
-install dependencies from the repository root with
-`python -m pip install -r requirements.txt`. ReportLab is required for PDF export;
-the shared requirements also include optional EtherNet/IP libraries reserved for
-future work. Windows python.org installations normally include Tk; on Linux,
+Install dependencies from the repository root with
+`python -m pip install -r requirements.txt`. ReportLab is required for PDF export.
+Windows python.org installations normally include Tk; on Linux,
 install your distribution's Tkinter package if needed.
 
 ```powershell
@@ -39,7 +38,10 @@ perform session registration and cleanup as needed. Progress shows selected oper
 finished, not a security verdict. Device applicability is not detected automatically.
 
 The GUI saves numbered PDFs automatically in `reports\ethernetip` beside the repository
-or executable. Use **Open current report** to view the latest report. Recorded exchanges
+or executable. Use **Open current report** to view the latest report, or
+**Report Center** to search, filter, open and delete saved reports and evidence files.
+Deleting removes only the selected file. Reports from earlier versions show `-` as their
+result. Recorded exchanges
 are saved in a matching sensitive `.evidence.json` file. Select **Include packet evidence
 in report** for a hex/ASCII appendix, or enable it after the run and use **More tools >
 Save current report again**. CLI reports are saved only with `--output` as PDF or JSON.
@@ -54,7 +56,7 @@ cases and required session setup and cleanup.
 Fuzz cases require a separate fuzzing confirmation. If the selection mixes baseline and
 fuzz cases, the baseline runs first and fuzzing runs in a separate session after at least
 one second. Cancellation, baseline failure, unexpected baseline replies, or failed baseline
-cleanup prevents the fuzz phase from starting. Mixed runs use at most two sessions and 42 requests in total; each
+cleanup prevents the fuzz phase from starting. Mixed runs use at most two sessions and 42 requests in total (43 with `ENIP-06`); each
 phase retains its own pacing and work budget.
 
 ### Bounded fuzz tests
@@ -96,7 +98,7 @@ authorization flag blocks the fuzz command.
 	affected even by valid requests. Prefer a representative isolated lab first.
 - The CLI `discover` command sends just one ListIdentity request. The baseline opens
 	one TCP connection to `44818`, sends at most 12 requests and registers at most one
-	session. The seven allowed CIP reads target Identity class `0x01`, instance `1`,
+	session. Selecting `ENIP-06` adds one unicast UDP request. The seven allowed CIP reads target Identity class `0x01`, instance `1`,
 	attributes `1-7`, using GetAttributeSingle (`0x0E`). No arbitrary service executor exists.
 - Live-suite request starts are spaced by at least 250 ms, with a work budget of at least
 	30 seconds, extended for long timeouts so a slow device can finish and be cleaned up,
@@ -126,21 +128,22 @@ authorization flag blocks the fuzz command.
 
 Potential impact labels describe what a failed control could affect. They are not
 measured severity ratings or confirmed findings. All review areas begin **Not assessed**.
-Identity discovery, a single session lifecycle and Identity-only CIP reads now have
-live checks. Other assessment areas remain manual or explicitly unimplemented.
+Identity discovery, a single session lifecycle, Identity-only CIP reads, same-value write
+denial and fixed malformed requests have live checks. CIP Security has an offline evidence
+review. Other assessment areas remain manual or explicitly unimplemented.
 
 | ID | Area | Current assessment method |
 | --- | --- | --- |
 | EIP-01 | Identity disclosure / TCP 44818 | Single-target ListIdentity probe |
-| EIP-02 | Discovery / UDP 44818 | Passive evidence and broadcast-domain review |
+| EIP-02 | Discovery / UDP 44818 | Optional unicast UDP ListIdentity (`ENIP-06`); broadcast-domain review is manual |
 | EIP-03 | Session lifecycle and resource limits | One registration/cleanup lifecycle; limits remain manual |
 | EIP-04 | Explicit CIP reads, objects and tags | Live Identity attributes 1-7; other objects remain uncovered |
-| EIP-05 | Writes, resets and controller mode changes | Policy and physical safeguard review only |
-| EIP-06 | CIP Security, trust and legacy paths | Profile, TLS/DTLS and certificate policy review |
+| EIP-05 | Writes, resets and controller mode changes | Isolated-bench same-value write-denial checks on Identity attributes 1-3; otherwise manual |
+| EIP-06 | CIP Security, trust and legacy paths | Offline configuration and certificate evidence (`--cip-security-evidence`); no handshake |
 | EIP-07 | Implicit I/O / UDP 2222 | Peer, multicast and approved capture review |
 | EIP-08 | Connection ownership / ForwardOpen | Ownership and connection policy review |
 | EIP-09 | Routed CIP / backplane / bridges | Architecture and conduit review |
-| EIP-10 | Encapsulation, CPF and CIP parser robustness | Vendor evidence; isolated-lab planning only |
+| EIP-10 | Encapsulation, CPF and CIP parser robustness | Bounded `FUZ-01` to `FUZ-08` cases on isolated hardware; vendor evidence review |
 | EIP-11 | Firmware and published advisories | Exact product/build advisory matching |
 | EIP-12 | Adjacent web, SNMP and engineering interfaces | Approved inventory and management review |
 | EIP-13 | Segmentation and remote access | Firewall, zone and conduit review |
@@ -175,7 +178,7 @@ The coverage output also traces all 46 cases from the Gen5 baseline workbook to
 implemented read-only or partial fuzz coverage, profile-dependent checks, manual review,
 or explicit exclusions. The two Identity-related enumeration cases are only partially covered:
 the live suite reads Identity attributes 1-7 and does not establish whether that
-exposure is authorized. Only the four explicitly listed fuzz cases are executable;
+exposure is authorized. Only the eight listed fuzz cases, `FUZ-01` to `FUZ-08`, are executable;
 arbitrary writes, flooding, and other excluded cases are not enabled by appearing in the catalog.
 
 Authorized single-target request, using a documentation address as a placeholder:
@@ -196,6 +199,23 @@ To run selected cases instead, repeat the `--case` option, for example
 `--case` options and both `--authorized` and `--fuzz-authorized`. Reports include the
 selection in JSON reproduction arguments. Replace these examples with the cases and target
 approved for your assessment.
+
+Run the same-value Identity write-denial checks only on an isolated bench with no connected
+process or outputs. This sends writes to the device and needs all three attestations:
+
+```powershell
+python main.py write-test 192.0.2.10 --authorized --write-authorized --isolated-lab --operator "Tester / approved lab ticket OT-123" --output write-denial.pdf
+```
+
+Optional and offline command-line features, which are not available in the desktop window:
+
+- `--profile policy.json` (with `test` or `selected`) compares the results with an approved
+  read-access policy for the same target.
+- `--cip-security-evidence evidence.json` adds an operator-supplied CIP Security configuration
+  and certificate review to the report. No handshake is performed. `secure_transports` may be
+  empty only when `mode` is `disabled` or `unknown`.
+- `simulate-write` produces a synthetic write example. It contacts no device and its output is
+  not device evidence.
 
 Replace the placeholder only with an explicitly approved target. There are no live
 network tests in the test suite. Discovery failures return exit code `1` and an
@@ -224,6 +244,7 @@ skipped dependencies. Authorization arguments are mandatory for active commands.
 | CIP-06 | Identity serial number (`UDINT`) |
 | CIP-07 | Identity product name (`SHORT_STRING`) |
 | ENIP-05 | UnregisterSession (`0x0066`) send, followed by local socket closure |
+| ENIP-06 | Optional, not preselected: one unicast UDP ListIdentity request to the same target |
 
 Encapsulation replies are checked for matching command, sender context, options,
 session handle (where applicable) and payload limits. CIP checks validate CPF framing,
@@ -243,8 +264,10 @@ deletion. Check device logs or vendor instrumentation for that assertion.
 
 ## Evidence and Reports
 
-PDF reports include the scoped target, operator, timing, outcome, selected results,
-device identity and relevant review decisions. The optional packet appendix displays
+PDF reports use the same layout as the USB reports. They open with the overall result, run
+summary, result counts, checks at a glance and required actions, followed by device details,
+detailed evidence and review decisions. `FAIL` means that a result needs review, not that a
+vulnerability is confirmed, and an overall `PASS` covers only the evaluated protocol checks. The optional packet appendix displays
 recorded requests and responses in hex and printable ASCII. The GUI also saves exact
 exchanges in a separate JSON evidence file. CLI `--output` supports `.pdf` and `.json`;
 standard output remains JSON. Characters unsupported by the PDF font are shown as
@@ -269,15 +292,20 @@ your evidence handling process requires them.
 
 - `main.py`: desktop launcher and bounded CLI.
 - `ui.py`: Tkinter inventory, review and evidence workflow; network work runs off the UI thread.
+- `report_center.py`: saved-report browser with search, filters, open and delete.
 - `modules/discovery.py`: bounded TCP ListIdentity exchange and defensive packet parser.
 - `modules/security.py`: attack-surface catalog and evidence-required review decisions.
 - `modules/live_tests.py`: bounded live suite, result classifications and coverage matrix.
-- `modules/fuzz_tests.py`: separately authorized bounded CIP boundary and malformed-path tests.
+- `modules/fuzz_tests.py`: separately authorized bounded CIP and encapsulation/session negative tests.
+- `modules/write_tests.py`: isolated-bench same-value Identity write-denial checks.
+- `modules/write_simulation.py`: offline synthetic write example; no network traffic.
+- `modules/policy.py`: optional approved read-access policy comparison.
+- `modules/cip_security.py`: offline CIP Security configuration and certificate evidence.
+- `modules/test_plan.py`: 46-case workbook coverage mapping.
 - `core/connection.py`, `core/session.py`, `core/cip.py`: bounded encapsulation transport,
   session lifecycle, CPF/CIP parsing and allowlisted Identity reads.
 - `reports/report.py`, `reports/pdf.py`: scoped assessment and PDF report generation.
 - `tests/`: offline protocol, CLI, report and native desktop workflow tests.
-- Remaining module skeletons, `dos/` and `fuzzing/`: not connected to the workbench.
 
 ## Coverage Limits and Device Profiles
 
@@ -285,13 +313,14 @@ No generic framework can guarantee **all EtherNet/IP/CIP test cases**. Coverage 
 on the applicable ODVA specifications, device capabilities, vendor objects and security
 requirements. The `coverage` command explicitly shows these gaps:
 
-- UDP discovery, implicit I/O, connected messaging, ownership and routed CIP: not implemented.
+- Broadcast UDP discovery, implicit I/O, connected messaging, ownership and routed CIP: not implemented.
 - Vendor objects, tags, assemblies and negative-access assertions: require a device profile.
-- CIP Security TLS/DTLS handshakes and certificate validation: manual review only.
+- CIP Security TLS/DTLS handshakes and certificate chain validation: not implemented; offline
+  evidence review only.
 - CIP Safety, Motion, Sync and other specialized profiles: not implemented.
 - CVE applicability and exact firmware matching: manual review only.
-- Writes, resets, mode/firmware changes and exhaustion: excluded. Fuzzing is limited
-  to the four opt-in CIP cases described above.
+- Process writes, resets, mode/firmware changes and exhaustion: excluded. Live writes are limited
+  to the same-value Identity checks, and fuzzing to the eight opt-in cases described above.
 - The 46 workbook cases are retained in the coverage output with SRS references,
   associated live cases, and explicit coverage limits; the workbook's generic pass/fail
   criteria are not treated as device-specific expected results.
@@ -308,10 +337,9 @@ explicit applicability decision, not a blanket pass.
 	 engineering/I/O peer relationships, without replay or network requests.
 2. Extend the existing Identity-only read allowlist using a reviewed device profile and
    expected results, first against a simulator and then approved isolated hardware.
-3. Add structured CIP Security configuration evidence and certificate lifecycle checks.
-4. Add exact model/hardware/firmware advisory correlation with source and applicability
+3. Add exact model/hardware/firmware advisory correlation with source and applicability
 	 evidence, without assuming that identity revision establishes a vulnerability.
-5. Add assessment persistence, trusted evidence manifests and richer report formats.
+4. Add assessment persistence, trusted evidence manifests and richer report formats.
 
 Disruptive testing is not part of this implementation. Any separate robustness testing
 needs its own isolated-lab scope, resource limits, instrumentation and recovery criteria.

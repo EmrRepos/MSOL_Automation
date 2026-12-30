@@ -1,11 +1,9 @@
 import json
-import os
 import queue
 import socket
 import sys
 import threading
 import tkinter as tk
-import webbrowser
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,6 +19,7 @@ from modules.fuzz_tests import FUZZ_CASES, FuzzTestRunner
 from modules.live_tests import DEFAULT_LIVE_CASES, LiveTestRunner, SelectedTestRunner, coverage_matrix
 from modules.security import REVIEW_STATUSES, SURFACES, SecurityAssessment
 from modules.write_tests import WRITE_CASES, WriteDenialRunner
+from report_center import ReportCenter, open_path
 from reports.report import ReportGenerator
 
 
@@ -75,6 +74,7 @@ class AssessmentApp:
         self.current_report_path: Path | None = None
         self.current_report_number: int | None = None
         self.report_is_current = False
+        self.report_center: ReportCenter | None = None
         self.scope_target = None
         self.scope_operator = None
         self.scope_authorized = False
@@ -158,6 +158,10 @@ class AssessmentApp:
         self.open_report_button = ttk.Button(toolbar, text='Open current report', style='Toolbar.TButton',
                                              command=self.open_current_report, state='disabled')
         self.open_report_button.pack(side='right')
+        # Stays available during a run because it only works with saved files.
+        self.report_center_button = ttk.Button(toolbar, text='Report Center', style='Toolbar.TButton',
+                                               command=self.show_report_center)
+        self.report_center_button.pack(side='right', padx=(0, 6))
         self.evidence_check = ttk.Checkbutton(shell, text='Include packet evidence in report',
                                               variable=self.include_evidence)
         self.evidence_check.pack(anchor='e')
@@ -272,6 +276,22 @@ class AssessmentApp:
                          self.check_button, self.open_report_button, self.save_button, self.suite_button,
                          self.select_all_button, self.clear_button, self.evidence_check)
 
+    def show_report_center(self) -> None:
+        if self.report_center is None:
+            self.report_center = ReportCenter(self.root, lambda: report_output_directory(), self._report_deleted)
+        self.report_center.show()
+
+    def _report_deleted(self, path: Path) -> None:
+        current = self.current_report_path
+        if current is None or path not in (current, current.with_suffix('.evidence.json')):
+            return
+        # The in-memory assessment is no longer fully saved, so it is saved again before being replaced.
+        self.report_is_current = False
+        if path == current:
+            self.current_report_path = None
+            self.current_report_number = None
+            self.open_report_button.configure(text='Open current report', state='disabled')
+
     def show_surface(self) -> None:
         self.surface_window.deiconify()
         self.surface_window.lift()
@@ -297,6 +317,16 @@ class AssessmentApp:
     def clear_selection(self) -> None:
         if not self.busy:
             self.live_tree.selection_remove(self.live_tree.selection())
+
+    @staticmethod
+    def _status_tag(status: str) -> str:
+        if status in ('unsupported', 'access_denied'):
+            return 'inconclusive'
+        if status in ('Running', 'Awaiting classification'):
+            return 'running'
+        if status in ('observed', 'inconclusive', 'protocol_anomaly', 'device_unresponsive'):
+            return status
+        return 'not_run'
 
     def _render_live(self) -> None:
         results = {item['id']: item for item in self.live_run['test_results']} if self.live_run else {}
@@ -328,10 +358,7 @@ class AssessmentApp:
             progress_label = f'{percent}%' if isinstance(percent, int) else '--'
             values = (f"{item['id']}  {item['area']}", progress_label,
                       STATUS_LABELS.get(status, status))
-            tag = ('inconclusive' if status in ('unsupported', 'access_denied') else
-                   'running' if status in ('Running', 'Awaiting classification') else
-                   status if status in ('observed', 'inconclusive', 'protocol_anomaly',
-                                                      'device_unresponsive') else 'not_run')
+            tag = self._status_tag(status)
             if self.live_tree.exists(item['id']):
                 self.live_tree.item(item['id'], values=values, tags=(tag,))
             else:
@@ -520,9 +547,7 @@ class AssessmentApp:
         values[1] = f"{self.case_progress.get(identifier, 0)}%"
         status = self.case_status.get(identifier, 'Pending')
         values[2] = STATUS_LABELS.get(status, status)
-        tag = 'running' if status in ('Running', 'Awaiting classification') else (
-            'not_run' if status == 'not_run' else status)
-        self.live_tree.item(identifier, values=values, tags=(tag,))
+        self.live_tree.item(identifier, values=values, tags=(self._status_tag(status),))
 
     def start_selected(self) -> None:
         if self.busy:
@@ -751,12 +776,14 @@ class AssessmentApp:
         if self.busy:
             if not self.closing and messagebox.askyesno('Active request',
                                                        'Stop the active operation and close after cleanup? '
-                                                       'The current assessment will be discarded.', parent=self.root):
+                                                       'Completed results are saved to a report; unsaved review notes are lost.', parent=self.root):
                 self.closing = True
                 self.stop_suite()
             return
         if self.live_run or self.assessment.reviews or self.identities or self._has_unsaved_review():
-            if not messagebox.askyesno('Close assessment', 'Close and discard the current in-memory assessment?', parent=self.root):
+            if not messagebox.askyesno('Close assessment', ('Close the assessment? The current report is already saved.' if self.report_is_current
+                                                              and not self._has_unsaved_review() else
+                                                              'Close and discard changes not yet saved to a report?'), parent=self.root):
                 return
         self.root.destroy()
 
@@ -834,7 +861,7 @@ class AssessmentApp:
             self._render_inventory()
             if self.scope_target is not None:
                 self.report_is_current = False
-                self.save_current_report()
+                self.save_current_report(use_recorded_scope=True, automatic=True)
             if self.closing:
                 self.root.destroy()
                 return
@@ -886,14 +913,15 @@ class AssessmentApp:
         while True:
             suffix = '' if number == 1 else f'_{number}'
             path = directory / f'{name}{suffix}.pdf'
-            if not path.exists():
+            if not path.exists() and not path.with_suffix('.evidence.json').exists():
                 return path, number
             number += 1
 
-    def save_current_report(self, *, use_recorded_scope: bool = False) -> bool:
+    def save_current_report(self, *, use_recorded_scope: bool = False, automatic: bool = False) -> bool:
         if self.busy:
             return False
-        if self._has_unsaved_review():
+        unsaved_review = self._has_unsaved_review()
+        if unsaved_review and not automatic:
             messagebox.showwarning('Unsaved review', 'Save the current review before generating the report.',
                                    parent=self.root)
             return False
@@ -909,15 +937,23 @@ class AssessmentApp:
         except ValueError as exc:
             messagebox.showerror('Report not saved', str(exc), parent=self.root)
             return False
+        created = []
         try:
             path, number = self._next_report_path()
+            created.append(path)
             ReportGenerator().save(str(path), report, include_packet_evidence=self.include_evidence.get())
             run = report['live_test_run']
             if run and run['exchanges']:
                 evidence_path = path.with_suffix('.evidence.json')
                 with evidence_path.open('x', encoding='utf-8', newline='') as stream:
+                    created.append(evidence_path)
                     stream.write(json.dumps(run['exchanges'], sort_keys=True))
         except (OSError, ValueError) as exc:
+            for incomplete in created:
+                try:
+                    incomplete.unlink(missing_ok=True)
+                except OSError as error:
+                    self._append_log(f'Cannot remove incomplete report {incomplete}: {error}')
             messagebox.showerror('Report save failed', str(exc), parent=self.root)
             return False
         self.current_report_path = path
@@ -925,6 +961,8 @@ class AssessmentApp:
         self.report_is_current = True
         self.open_report_button.configure(text=f'Open current report (#{number})', state='normal')
         self.status.set(f'Report #{number} saved | {path}')
+        if unsaved_review:
+            self._append_log('Report saved without the unsaved review notes. Save the review, then save the report again.')
         return True
 
     def open_current_report(self) -> bool:
@@ -936,11 +974,7 @@ class AssessmentApp:
                                 parent=self.root)
             return False
         try:
-            opener = getattr(os, 'startfile', None)
-            if opener is not None:
-                opener(str(path))
-            elif not webbrowser.open(path.as_uri()):
-                raise OSError('No application is available to open the PDF report.')
+            open_path(path)
         except OSError as exc:
             messagebox.showerror('Could not open report', str(exc), parent=self.root)
             return False

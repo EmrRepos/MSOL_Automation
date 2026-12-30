@@ -247,6 +247,7 @@ class SecurityTests(unittest.TestCase):
         self.assertTrue(_hex_ascii_lines('00' * 17)[1].startswith('00000010'))
         cases = [
             ({'id': 'CIP-01', 'status': 'observed'}, 'PASS'),
+            ({'id': 'ENIP-06', 'status': 'observed'}, 'PASS'),
             ({'id': 'ENIP-05', 'status': 'observed'}, 'OBSERVED'),
             ({'id': 'FUZ-01', 'status': 'observed'}, 'OBSERVED'),
             ({'id': 'WRITE-01', 'status': 'observed', 'write_attempted': True,
@@ -288,6 +289,75 @@ class SecurityTests(unittest.TestCase):
                                        ('192.0.2.10', 'Lab', 'sample')):
             with self.assertRaisesRegex(ValueError, 'match'):
                 ReportGenerator().build(target, operator, True, mode, 'Test', [], SecurityAssessment(), live_run=run)
+
+    def test_pdf_colours_expired_certificates_and_breaks_lines(self):
+        from modules.cip_security import CertificateEvidence, CIPSecurityEvidence
+        from reports import pdf
+
+        certificates = tuple(CertificateEvidence(f'CN={name}', 'CN=ca', 'AB', start, end) for name, start, end in (
+            ('expired', '2020-01-01T00:00:00Z', '2021-01-01T00:00:00Z'),
+            ('valid', '2020-01-01T00:00:00Z', '2999-01-01T00:00:00Z')))
+        evidence = CIPSecurityEvidence(
+            name='Lab', target='192.0.2.10', evidence_reference='OT-123', source='Export', mode='enabled',
+            secure_transports=('TLS',), legacy_plaintext='denied', peer_identity_mapping='verified',
+            certificate_trust='managed', certificate_lifecycle='managed', certificates=certificates)
+        report = ReportGenerator().build('192.0.2.10', 'Lab', True, 'manual', 'Manual review', [],
+                                         SecurityAssessment(), cip_security=evidence)
+        self.assertIn('--cip-security-evidence', report['reproduction']['prerequisites'])
+        with patch('reports.pdf.SimpleDocTemplate') as document, patch(
+                'reports.pdf.TableStyle', side_effect=pdf.TableStyle) as style:
+            ReportGenerator().save('report.pdf', report)
+        self.assertNotIn('\\nIssuer', story_text(document.return_value.build.call_args.args[0]))
+        fills = {command[3].hexval() for call in style.call_args_list for command in call.args[0]
+                 if command[0] == 'BACKGROUND'}
+        self.assertLessEqual({'0xa02121', '0x17643b'}, fills)
+
+    def test_pdf_leads_with_overall_result_and_actions(self):
+        from modules.live_tests import LiveTestRunner
+        from test_live_tests import DeviceSocket
+
+        with patch('core.connection.socket.create_connection', return_value=DeviceSocket()), patch(
+            'threading.Event.wait', return_value=False
+        ):
+            run = LiveTestRunner().run('192.0.2.10', 'Lab', True)
+
+        def content(**changes):
+            report = ReportGenerator().build('192.0.2.10', 'Lab', True, 'live', 'Test', [], SecurityAssessment(),
+                                             live_run={**run, **changes})
+            with patch('reports.pdf.SimpleDocTemplate') as document:
+                ReportGenerator().save('report.pdf', report)
+            return story_text(document.return_value.build.call_args.args[0])
+
+        def with_status(status):
+            return [{**item, 'status': status} if item['id'] == 'CIP-01' else item for item in run['test_results']]
+
+        text = content()
+        order = [text.index(name) for name in (
+            'Overall result: PASS', 'Run summary', 'Checks at a glance', 'Action required', 'Device details',
+            'Detailed evidence', 'Packet evidence appendix', 'Appendix: result meanings', 'Abbreviations')]
+        self.assertEqual(order, sorted(order))
+        self.assertIn('does not establish that the device is secure', text)
+        self.assertIn('No item needing action', text)
+        for changes, expected in (
+            ({'test_results': with_status('protocol_anomaly')}, 'FAIL'),
+            ({'test_results': with_status('inconclusive')}, 'INCONCLUSIVE'),
+            ({'test_results': with_status('access_denied')}, 'COMPLETED'),
+            ({'test_results': with_status('unsupported')}, 'PASS'),
+            ({'outcome': 'cancelled'}, 'CANCELLED'),
+            ({'outcome': 'incomplete'}, 'INCOMPLETE'),
+        ):
+            with self.subTest(expected=expected, changes=changes.keys()):
+                self.assertIn(f'Overall result: {expected}\n', content(**changes))
+        self.assertIn('not a confirmed vulnerability', content(test_results=with_status('protocol_anomaly')))
+
+    def test_pdf_accepts_very_long_review_notes(self):
+        assessment = SecurityAssessment()
+        assessment.record_review('EIP-01', REVIEW_STATUSES[1], 'long note ' * 800 + 'line\n' * 300 + 'END OF NOTE')
+        report = ReportGenerator().build('192.0.2.10', 'Lab', True, 'manual', 'Manual review', [], assessment)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'report.pdf'
+            ReportGenerator().save(str(path), report)
+            self.assertGreater(path.stat().st_size, 1000)
 
 
 if __name__ == '__main__':

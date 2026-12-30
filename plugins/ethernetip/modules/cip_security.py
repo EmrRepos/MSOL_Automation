@@ -39,7 +39,7 @@ class CIPSecurityEvidence:
 
     @classmethod
     def load(cls, path: str) -> 'CIPSecurityEvidence':
-        with Path(path).open(encoding='utf-8') as stream:
+        with Path(path).open(encoding='utf-8-sig') as stream:
             data = json.load(stream)
         fields = {
             'name', 'target', 'evidence_reference', 'source', 'mode',
@@ -62,10 +62,11 @@ class CIPSecurityEvidence:
         if data['certificate_lifecycle'] not in LIFECYCLE_STATES:
             raise ValueError('Certificate lifecycle has an unsupported status.')
         transports = data['secure_transports']
-        if (not isinstance(transports, list) or not transports
+        if (not isinstance(transports, list) or (not transports and data['mode'] == 'enabled')
                 or any(not isinstance(item, str) or item not in TRANSPORTS for item in transports)
                 or len(set(transports)) != len(transports)):
-            raise ValueError('secure_transports must contain distinct supported transport names.')
+            raise ValueError('secure_transports must contain distinct supported transport names; '
+                             'it may be empty only when the mode is disabled or unknown.')
 
         certificates = []
         cert_fields = {'subject', 'issuer', 'sha256_fingerprint', 'not_before_utc', 'not_after_utc'}
@@ -160,7 +161,7 @@ def evaluate_cip_security(target: str, evidence: CIPSecurityEvidence | None,
             'certificates': [asdict(certificate) for certificate in evidence.certificates],
         },
         'checks': certificate_checks,
-        'summary': (f"CIP Security evidence - Mode: {evidence.mode}; secure transports: {', '.join(evidence.secure_transports)}; "
+        'summary': (f"CIP Security evidence - Mode: {evidence.mode}; secure transports: {', '.join(evidence.secure_transports) or 'none recorded'}; "
                     f"legacy plaintext: {evidence.legacy_plaintext}; "
                     f"peer identity mapping: {evidence.peer_identity_mapping}; "
                     f"certificate trust: {evidence.certificate_trust}; "

@@ -76,6 +76,17 @@ class CIPSecurityEvidenceTests(unittest.TestCase):
         self.assertEqual(result['checks'], [])
         self.assertIn('Not assessed', result['summary'])
 
+    def test_disabled_mode_may_have_no_secure_transports(self):
+        data = {**evidence_data(), 'mode': 'disabled', 'secure_transports': []}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'evidence.json'
+            path.write_text(json.dumps(data), encoding='utf-8-sig')
+            evidence = CIPSecurityEvidence.load(str(path))
+            self.assertIn('secure transports: none recorded', evaluate_cip_security('192.0.2.10', evidence)['summary'])
+            path.write_text(json.dumps({**data, 'mode': 'enabled'}), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'secure_transports'):
+                CIPSecurityEvidence.load(str(path))
+
 
 if __name__ == '__main__':
     unittest.main()

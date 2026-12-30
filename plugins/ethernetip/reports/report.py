@@ -114,7 +114,9 @@ class ReportGenerator:
             'security_policy': evaluate_policy(target, mode, live_run, profile),
             'cip_security': evaluate_cip_security(target, cip_security),
             'reproduction': {
-                'prerequisites': 'Same approved target, network vantage point, device build/configuration and maintenance conditions.',
+                'prerequisites': 'Same approved target, network vantage point, device build/configuration and maintenance conditions.' +
+                                 (' Supply the same policy file with --profile.' if profile else '') +
+                                 (' Supply the same evidence file with --cip-security-evidence.' if cip_security else ''),
                 'cli_arguments': (['python', 'main.py', 'write-test' if writes else 'selected' if mixed else 'fuzz' if fuzz else 'test', target, '--authorized',
                                    '--operator', operator.strip(), '--timeout',
                                    str(live_run['limits']['request_timeout_seconds'])] +

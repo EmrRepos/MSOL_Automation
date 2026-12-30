@@ -265,7 +265,7 @@ class UITests(unittest.TestCase):
         for width, height in ((1180, 820), (820, 650)):
             self.root.geometry(f'{width}x{height}')
             self.root.update()
-            for widget in (self.app.open_report_button, self.app.tools_button, self.app.check_button,
+            for widget in (self.app.report_center_button, self.app.open_report_button, self.app.tools_button, self.app.check_button,
                            self.app.suite_button, self.app.live_tree, self.app.inventory):
                 with self.subTest(size=(width, height), widget=widget):
                     self.assertTrue(widget.winfo_ismapped())
@@ -543,7 +543,7 @@ class UITests(unittest.TestCase):
         self.assertEqual(latest_report.name, 'ethernet-ip-live-192.0.2.10_2.pdf')
         self.assertEqual(self.app.current_report_number, 2)
         self.assertEqual(self.app.open_report_button.cget('text'), 'Open current report (#2)')
-        with patch('ui.os.startfile', create=True) as startfile:
+        with patch('report_center.os.startfile', create=True) as startfile:
             self.assertTrue(self.app.open_current_report())
         startfile.assert_called_once_with(str(latest_report))
 
@@ -656,6 +656,62 @@ class UITests(unittest.TestCase):
             self.app.events.put(('suite_error', 'Cancelled before connection'))
             self.app._poll()
             destroy.assert_called_once()
+
+    def test_automatic_save_keeps_results_when_review_is_unsaved(self):
+        self.load_evidence()
+        first = self.app.current_report_path
+        self.app.catalog.selection_set('EIP-01')
+        self.app._select_surface()
+        self.app.notes.insert('1.0', 'Unsaved evidence')
+        with patch('ui.messagebox.showwarning') as warning:
+            self.app.events.put(('suite_error', 'Test fixture'))
+            self.app._poll()
+        warning.assert_not_called()
+        self.assertNotEqual(self.app.current_report_path, first)
+        self.assertTrue(self.app.current_report_path.exists())
+        self.assertIn('without the unsaved review', self.app.inventory.get('1.0', 'end'))
+        self.assertEqual(self.app.notes.get('1.0', 'end').strip(), 'Unsaved evidence')
+
+    def test_report_number_skips_leftover_evidence_file(self):
+        self.load_evidence()
+        path, _ = self.app._next_report_path()
+        path.with_suffix('.evidence.json').write_text('[]', encoding='utf-8')
+        self.assertNotEqual(self.app._next_report_path()[0], path)
+
+    def test_denied_and_unsupported_rows_use_a_configured_colour(self):
+        self.app._begin_progress(('CIP-01',))
+        for status in ('access_denied', 'unsupported'):
+            self.app._record_progress(f'CIP-01: {status} - test')
+            self.assertEqual(self.app.live_tree.item('CIP-01', 'tags')[0], 'inconclusive')
+
+    def test_failed_save_removes_incomplete_pdf(self):
+        self.load_evidence()
+        path, _ = self.app._next_report_path()
+
+        def fail(_generator, destination, *_args, **_kwargs):
+            Path(destination).write_bytes(b'partial')
+            raise OSError('disk full')
+
+        with patch('ui.ReportGenerator.save', fail), patch('ui.messagebox.showerror') as error:
+            self.assertFalse(self.app.save_current_report())
+        error.assert_called_once()
+        self.assertFalse(path.exists())
+
+    def test_deleting_the_current_report_marks_the_assessment_unsaved(self):
+        self.load_evidence()
+        path = self.app.current_report_path
+        self.app.show_report_center()
+        center = self.app.report_center
+        self.app.show_report_center()
+        self.assertIs(self.app.report_center, center)
+        center.table.selection_set(path.name)
+        with patch('report_center.messagebox.askyesno', return_value=True):
+            center.delete_selected()
+        self.assertFalse(path.exists())
+        self.assertFalse(self.app.report_is_current)
+        self.assertIsNone(self.app.current_report_path)
+        self.assertEqual(str(self.app.open_report_button.cget('state')), 'disabled')
+        self.assertTrue(self.app.save_current_report())
 
 
 if __name__ == '__main__':

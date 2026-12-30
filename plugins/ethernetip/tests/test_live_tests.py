@@ -1,12 +1,15 @@
 import socket
 import struct
 import threading
+import time
 import unittest
+from dataclasses import replace
+from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
 from modules.live_tests import LIVE_CASES, LiveTestRunner, SelectedTestRunner, coverage_matrix, parse_discovery_items
 from modules.fuzz_tests import FUZZ_CASES, FuzzTestRunner
-from modules.discovery import HEADER, LIST_IDENTITY
+from modules.discovery import HEADER, LIST_IDENTITY, parse_identity_payload
 from test_discovery import identity_payload
 from test_protocol import SimulatedSocket
 
@@ -687,6 +690,45 @@ class SelectedSuiteTests(unittest.TestCase):
         self.assertEqual(connect.call_count, 1)
         self.assertEqual(run['outcome'], 'cancelled')
         self.assertIn('before the fuzz phase', run['stop_reason'])
+
+    def test_mixed_request_limit_includes_udp(self):
+        udp = ([], {'transport': 'UDP', 'request_hex': '', 'response_hex': ''})
+        for selected, limit in ((('ENIP-01', 'FUZ-01'), 42), (('ENIP-01', 'ENIP-06', 'FUZ-01'), 43)):
+            with self.subTest(selected=selected), patch(
+                'core.connection.socket.create_connection', side_effect=[DeviceSocket(), SimulatedSocket()]
+            ), patch('modules.live_tests.Discovery.discover_udp', return_value=udp), patch(
+                'threading.Event.wait', return_value=False
+            ):
+                run = SelectedTestRunner().run('192.0.2.10', 'Lab', True, selected, fuzz_authorized=True)
+            self.assertEqual(run['limits']['max_requests'], limit)
+
+    def test_udp_only_start_time_precedes_the_exchange(self):
+        during = []
+
+        def discover(_self, _target, _timeout):
+            time.sleep(0.02)
+            during.append(datetime.now(timezone.utc))
+            return [], {'transport': 'UDP', 'request_hex': '', 'response_hex': ''}
+
+        with patch('modules.live_tests.Discovery.discover_udp', discover):
+            run = LiveTestRunner().run('192.0.2.10', 'Lab', True, case_id='ENIP-06')
+        self.assertLess(datetime.fromisoformat(run['started_at_utc']), during[0])
+
+    def test_consistency_is_checked_when_udp_identity_differs_only_in_status(self):
+        tcp = parse_identity_payload(identity_payload())[0]
+        udp = replace(tcp, status=tcp.status ^ 1)
+        for product, expected in ((tcp.product_code, []), (tcp.product_code + 1, ['product_code'])):
+            identities = [replace(tcp, product_code=product)]
+            exchange = {'transport': 'UDP', 'request_hex': '', 'response_hex': ''}
+            with self.subTest(product=product), patch(
+                'core.connection.socket.create_connection', return_value=DeviceSocket()
+            ), patch('modules.live_tests.parse_identity_payload', return_value=identities), patch(
+                'modules.live_tests.Discovery.discover_udp',
+                return_value=([replace(udp, product_code=product)], exchange)
+            ), patch('threading.Event.wait', return_value=False):
+                run = LiveTestRunner().run('192.0.2.10', 'Lab', True, case_ids=('ENIP-01', 'CIP-03', 'ENIP-06'))
+            self.assertEqual(len(run['identities']), 2)
+            self.assertEqual([item['field'] for item in run['consistency_observations']], expected)
 
 
 if __name__ == '__main__':
